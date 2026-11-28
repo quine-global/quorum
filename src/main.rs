@@ -9,11 +9,14 @@ mod cjson;
 mod dsse;
 mod feed;
 mod keyring;
+mod merkle;
+mod note;
 mod pgp;
 mod source;
 mod store;
 mod sums;
 mod time;
+mod tlog;
 mod tuf;
 
 use std::io::{BufRead, Write};
@@ -77,6 +80,11 @@ enum Cmd {
     },
     /// Make an Ed25519 key pair for signing attestations: <prefix>.pem and <prefix>.pub.pem
     Keygen { prefix: PathBuf },
+    /// Transparency: keep, witness or monitor a log of attestations
+    Log {
+        #[command(subcommand)]
+        cmd: LogCmd,
+    },
     /// Publish freshness: a TUF repository saying which release is the latest
     Tuf {
         #[command(subcommand)]
@@ -99,6 +107,7 @@ enum Cmd {
 }
 
 #[derive(Subcommand)]
+#[allow(clippy::large_enum_variant)] // parsed once
 enum ProjectCmd {
     /// Add a project
     Add {
@@ -123,6 +132,18 @@ enum ProjectCmd {
         /// Pin the TUF root without asking (only sensible with --tuf-root-sha256)
         #[arg(long)]
         yes: bool,
+        /// A transparency log (https://… or a directory): attestations count only if logged
+        #[arg(long, requires = "log_key")]
+        log: Option<String>,
+        /// The log's verifier key (name+hash+key)
+        #[arg(long, requires = "log")]
+        log_key: Option<String>,
+        /// A witness's verifier key (repeat for several)
+        #[arg(long = "witness", requires = "log")]
+        witnesses: Vec<String>,
+        /// How many witnesses must have cosigned [default: all of them]
+        #[arg(long, requires = "log")]
+        witness_threshold: Option<usize>,
     },
     List,
     Remove {
@@ -207,6 +228,7 @@ fn run(cli: Cli) -> Result<bool> {
         }
         Cmd::Keygen { prefix } => keygen(&prefix).map(|_| true),
         Cmd::Tuf { cmd } => tuf_cmd(cmd).map(|_| true),
+        Cmd::Log { cmd } => log_cmd(&home, cmd),
         Cmd::Attest {
             key,
             release,
@@ -238,7 +260,35 @@ fn project_cmd(home: &Path, cmd: ProjectCmd) -> Result<()> {
             tuf,
             tuf_root_sha256,
             yes,
+            log,
+            log_key,
+            witnesses,
+            witness_threshold,
         } => {
+            let log = match (log, log_key) {
+                (Some(url), Some(key)) => {
+                    let cfg = tlog::LogConfig {
+                        url,
+                        key,
+                        witness_threshold: witness_threshold.unwrap_or(witnesses.len()),
+                        witnesses,
+                    };
+                    if cfg.witness_threshold > cfg.witnesses.len() {
+                        bail!(
+                            "--witness-threshold {} but {} witness(es)",
+                            cfg.witness_threshold,
+                            cfg.witnesses.len()
+                        );
+                    }
+                    let v = tlog::fetch(&cfg, None).context("checking the transparency log")?;
+                    println!(
+                        "Log {}: {} entries, signed and cosigned as required.",
+                        v.checkpoint.origin, v.checkpoint.size
+                    );
+                    Some(cfg)
+                }
+                _ => None,
+            };
             let file = match preset.as_deref() {
                 Some("bitcoin-core") => ProjectFile {
                     feed: FeedKind::GuixSigs,
@@ -246,6 +296,7 @@ fn project_cmd(home: &Path, cmd: ProjectCmd) -> Result<()> {
                     release_prefix: Some(release_prefix.unwrap_or_else(|| "bitcoin-".into())),
                     threshold: None,
                     tuf: tuf.clone(),
+                    log: log.clone(),
                     rebuilders: vec![],
                 },
                 Some(other) => bail!("no preset {other:?} (there is: bitcoin-core)"),
@@ -255,6 +306,7 @@ fn project_cmd(home: &Path, cmd: ProjectCmd) -> Result<()> {
                     release_prefix,
                     threshold: None,
                     tuf: tuf.clone(),
+                    log: log.clone(),
                     rebuilders: vec![],
                 },
             };
@@ -639,10 +691,33 @@ fn check(
         }
     };
 
+    let logged = match &p.file.log {
+        Some(cfg) => match tlog::fetch(cfg, Some(&p.log_state_path())) {
+            Ok(v) => {
+                let by = if v.witnesses.is_empty() {
+                    String::new()
+                } else {
+                    let names: Vec<&str> = v.witnesses.iter().map(|(n, _)| n.as_str()).collect();
+                    format!(", cosigned by {}", names.join(", "))
+                };
+                println!(
+                    "  log     {}: {} entries{by}",
+                    v.checkpoint.origin, v.checkpoint.size
+                );
+                Some(v.contains())
+            }
+            Err(e) => {
+                println!("FAIL: the transparency log doesn't check out: {e:#}");
+                return Ok(false);
+            }
+        },
+        None => None,
+    };
+
     let mut counted = 0usize;
     let mut conflicts = 0usize;
     for r in &p.file.rebuilders {
-        let verdict = judge(p, &src, r, &release, &name, &hash, now);
+        let (verdict, leaf) = judge(p, &src, r, &release, &name, &hash, now);
         let signed =
             |c: &Option<SystemTime>| c.map(|c| format!("signed {}", date(c))).unwrap_or_default();
         let (label, detail, counts) = match &verdict {
@@ -698,6 +773,15 @@ fn check(
             Verdict::NoAttestation => ("NO ATTESTATION", format!("nothing for {release}"), false),
             Verdict::Error(e) => ("ERROR", e.clone(), false),
         };
+        // With a log, an attestation counts only if it's in there for all to see.
+        let (label, detail, counts) = match &logged {
+            Some(set) if counts && !leaf.is_some_and(|h| set.contains(&h)) => (
+                "NOT LOGGED",
+                "their attestation isn't in the transparency log, so it doesn't count".to_string(),
+                false,
+            ),
+            _ => (label, detail, counts),
+        };
         conflicts += usize::from(matches!(verdict, Verdict::Mismatch(_)));
         counted += usize::from(counts);
         println!("  {:<20} {:<15} {}", r.name, label, detail);
@@ -729,11 +813,18 @@ fn judge(
     name: &str,
     hash: &str,
     now: SystemTime,
-) -> Verdict {
+) -> (Verdict, Option<merkle::Hash>) {
+    let mut leaf = None;
     let res = (|| -> Result<Verdict> {
         let Some(att) = p.file.feed.fetch(src, release, &r.name, name)? else {
             return Ok(Verdict::NoAttestation);
         };
+        leaf = Some(merkle::leaf_hash(&tlog::entry(
+            p.file.feed,
+            &r.name,
+            release,
+            &att,
+        )?));
         let keys = pinned_keys(p, r)?;
         let (status, entries) = match att {
             Attestation::PgpSums { sums: data, sig } => {
@@ -781,7 +872,8 @@ fn judge(
             None => Verdict::Match(status),
         })
     })();
-    res.unwrap_or_else(|e| Verdict::Error(format!("{e:#}")))
+    let verdict = res.unwrap_or_else(|e| Verdict::Error(format!("{e:#}")));
+    (verdict, leaf)
 }
 
 pub fn rank(s: &SigStatus) -> u8 {
@@ -1086,4 +1178,265 @@ fn tuf_cmd(cmd: TufCmd) -> Result<()> {
         }
     }
     Ok(())
+}
+
+// ── transparency ────────────────────────────────────────────────────────────
+
+#[derive(Subcommand)]
+enum LogCmd {
+    /// Start a log in a directory; prints its verifier key for projects to pin
+    Init {
+        dir: PathBuf,
+        /// The log's private key (Ed25519 PKCS#8, `quorum keygen`)
+        #[arg(long)]
+        key: PathBuf,
+        /// Its name, e.g. example.org/hello-log; checkpoints carry it
+        #[arg(long)]
+        origin: String,
+    },
+    /// Append a rebuilder's attestation and sign the new checkpoint
+    Add {
+        dir: PathBuf,
+        #[arg(long)]
+        key: PathBuf,
+        #[arg(long)]
+        rebuilder: String,
+        #[arg(long)]
+        release: String,
+        /// attestation.dsse.json, or for guix.sigs a SHA256SUMS file
+        attestation: PathBuf,
+        /// For guix.sigs: the SHA256SUMS file's .asc
+        #[arg(long)]
+        signature: Option<PathBuf>,
+    },
+    /// Print the verifier key for a private key: a log's, or with --witness a witness's
+    Vkey {
+        #[arg(long)]
+        key: PathBuf,
+        #[arg(long)]
+        name: String,
+        #[arg(long)]
+        witness: bool,
+    },
+    /// Act as a witness: check the log only grew since last time, and cosign its checkpoint
+    Witness {
+        /// The log (https://… or a directory)
+        url: String,
+        /// The log's verifier key
+        #[arg(long)]
+        log_key: String,
+        /// Your witness name and private key
+        #[arg(long)]
+        name: String,
+        #[arg(long)]
+        key: PathBuf,
+        /// Where you keep the last checkpoint you cosigned (one file per log)
+        #[arg(long)]
+        state: PathBuf,
+        /// Write the cosignature line here [default: standard output]
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
+    /// Add witnesses' cosignature lines to the log's checkpoint
+    Attach {
+        dir: PathBuf,
+        #[arg(required = true)]
+        cosignatures: Vec<PathBuf>,
+    },
+    /// Read every entry of a project's log and report conflicting hashes
+    Monitor {
+        #[arg(short, long)]
+        project: Option<String>,
+    },
+}
+
+fn ed25519_key(path: &Path) -> Result<ed25519_dalek::SigningKey> {
+    use ed25519_dalek::pkcs8::DecodePrivateKey;
+    let pem =
+        std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+    ed25519_dalek::SigningKey::from_pkcs8_pem(&pem)
+        .with_context(|| format!("{}: not an Ed25519 PKCS#8 private key", path.display()))
+}
+
+fn log_cmd(home: &Path, cmd: LogCmd) -> Result<bool> {
+    match cmd {
+        LogCmd::Init { dir, key, origin } => {
+            let vkey = tlog::init(&dir, &origin, &ed25519_key(&key)?)?;
+            println!("Started {origin} in {}.", dir.display());
+            println!("Its verifier key, for `quorum project add … --log-key`:");
+            println!("{vkey}");
+        }
+        LogCmd::Add {
+            dir,
+            key,
+            rebuilder,
+            release,
+            attestation,
+            signature,
+        } => {
+            store::check_name("rebuilder name", &rebuilder)?;
+            store::check_name("release", &release)?;
+            let data = std::fs::read(&attestation)
+                .with_context(|| format!("reading {}", attestation.display()))?;
+            let (kind, att) = match signature {
+                Some(sig) => (
+                    FeedKind::GuixSigs,
+                    Attestation::PgpSums {
+                        sums: data,
+                        sig: std::fs::read(&sig)
+                            .with_context(|| format!("reading {}", sig.display()))?,
+                    },
+                ),
+                None => (FeedKind::InToto, Attestation::Dsse(data)),
+            };
+            let entry = tlog::entry(kind, &rebuilder, &release, &att)?;
+            let (size, added) = tlog::append(&dir, &ed25519_key(&key)?, &[entry])?;
+            println!(
+                "{} The log has {size} entries; its checkpoint is new, so witnesses need to cosign it again.",
+                if added == 0 {
+                    "Already logged."
+                } else {
+                    "Logged."
+                }
+            );
+        }
+        LogCmd::Vkey { key, name, witness } => {
+            let k = ed25519_key(&key)?.verifying_key();
+            let v = if witness {
+                note::witness_vkey(&name, &k)?
+            } else {
+                note::log_vkey(&name, &k)?
+            };
+            println!("{v}");
+        }
+        LogCmd::Witness {
+            url,
+            log_key,
+            name,
+            key,
+            state,
+            out,
+        } => {
+            let now = SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            let (line, cp) =
+                tlog::witness(&url, &log_key, &name, &ed25519_key(&key)?, &state, now)?;
+            match out {
+                Some(o) => {
+                    std::fs::write(&o, &line)?;
+                    eprintln!(
+                        "Cosigned {} at size {}: {}",
+                        cp.origin,
+                        cp.size,
+                        o.display()
+                    );
+                }
+                None => print!("{line}"),
+            }
+        }
+        LogCmd::Attach { dir, cosignatures } => {
+            let mut lines = String::new();
+            for c in &cosignatures {
+                lines.push_str(
+                    &std::fs::read_to_string(c)
+                        .with_context(|| format!("reading {}", c.display()))?,
+                );
+            }
+            tlog::attach(&dir, &lines)?;
+            println!("Attached {} cosignature(s).", cosignatures.len());
+        }
+        LogCmd::Monitor { project } => return monitor(&open_project(home, project.as_deref())?),
+    }
+    Ok(true)
+}
+
+/// Reads the whole log: every entry must hash to its leaf; entries by pinned
+/// rebuilders are verified and their claims compared.
+fn monitor(p: &Project) -> Result<bool> {
+    let cfg = p
+        .file
+        .log
+        .as_ref()
+        .context("this project has no transparency log (`project add … --log`)")?;
+    let view = tlog::fetch(cfg, Some(&p.log_state_path()))?;
+    println!(
+        "{}: {} entries, checkpoint verified",
+        view.checkpoint.origin, view.checkpoint.size
+    );
+    let now = SystemTime::now();
+    let mut claims: Vec<tlog::Claim> = Vec::new();
+    let (mut unverified, mut mislabelled) = (0usize, Vec::new());
+    for (i, leaf) in view.leaves.iter().enumerate() {
+        let data = tlog::fetch_entry(cfg, i)?;
+        if &merkle::leaf_hash(&data) != leaf {
+            bail!(
+                "entry {i} doesn't match its leaf hash: the log serves something else than it signed"
+            );
+        }
+        let e = tlog::parse_entry(&data).with_context(|| format!("entry {i}"))?;
+        let Some(r) = p.rebuilder(&e.rebuilder) else {
+            unverified += 1;
+            continue;
+        };
+        let keys = pinned_keys(p, r)?;
+        let subjects: Option<Vec<(String, String)>> = match &e.att {
+            Attestation::PgpSums { sums: data, sig } => {
+                let mut best = SigStatus::Bad;
+                for k in &keys {
+                    if let PubKey::Pgp(c) = k {
+                        let s = c.check(sig, data, now)?;
+                        if rank(&s) > rank(&best) {
+                            best = s;
+                        }
+                    }
+                }
+                // An expired key still said what it said; a revoked one didn't count.
+                (rank(&best) >= 2)
+                    .then(|| sums::parse(data).into_iter().map(|(h, n)| (n, h)).collect())
+            }
+            Attestation::Dsse(data) => {
+                let refs: Vec<&PubKey> = keys.iter().collect();
+                match dsse::verify(data, &refs)? {
+                    dsse::Outcome::Good(st) => {
+                        if let Some(theirs) = st.release.as_ref().filter(|t| **t != e.release) {
+                            mislabelled.push(format!(
+                                "entry {i}: {}'s attestation for {theirs} logged as {}",
+                                e.rebuilder, e.release
+                            ));
+                        }
+                        Some(st.subjects)
+                    }
+                    dsse::Outcome::Bad(_) => None,
+                }
+            }
+        };
+        match subjects {
+            Some(s) => claims.extend(
+                s.into_iter()
+                    .map(|(n, h)| (e.release.clone(), e.rebuilder.clone(), n, h)),
+            ),
+            None => unverified += 1,
+        }
+    }
+    let (equivocations, disagreements) = tlog::conflicts(&claims);
+    println!(
+        "{} claim(s) by pinned rebuilders; {unverified} entr(y/ies) by others or not verifiable with your keys",
+        claims.len()
+    );
+    for m in &mislabelled {
+        println!("MISLABELLED: {m}");
+    }
+    for e in &equivocations {
+        println!("EQUIVOCATION: {e}");
+    }
+    for d in &disagreements {
+        println!("DISAGREEMENT: {d}");
+    }
+    let clean = equivocations.is_empty() && disagreements.is_empty() && mislabelled.is_empty();
+    if clean {
+        println!("OK: no conflicting hashes.");
+    }
+    Ok(clean)
 }

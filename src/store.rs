@@ -34,6 +34,9 @@ pub struct ProjectFile {
     /// is the latest. Its pinned and updated metadata lives in `tuf/`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tuf: Option<String>,
+    /// The transparency log rebuilders' attestations must be in to count.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub log: Option<crate::tlog::LogConfig>,
     #[serde(default, rename = "rebuilder")]
     pub rebuilders: Vec<Rebuilder>,
 }
@@ -152,6 +155,11 @@ impl Project {
     /// Trusted TUF metadata: the pinned root, then whatever updates verified.
     pub fn tuf_dir(&self) -> PathBuf {
         self.dir.join("tuf")
+    }
+
+    /// The log head last verified: the next one must extend it.
+    pub fn log_state_path(&self) -> PathBuf {
+        self.dir.join("log-state.json")
     }
 
     pub fn key_path(&self, rebuilder: &str) -> PathBuf {

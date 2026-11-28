@@ -190,10 +190,65 @@ top-level targets only (no delegations). Written by `quorum tuf`: Ed25519,
 no consistent snapshots. Reading repositories made by python-tuf or tuf-on-ci
 should work but hasn't been tested.
 
+## Transparency: the same story for everyone
+
+A rebuilder could sign one hash for most people and another for a target.
+With a transparency log, an attestation counts only if it's in an
+append-only log that everyone sees, so a second hash would be there for
+anyone to find.
+
+The log is static files (any web server or git repo):
+
+```
+checkpoint            signed note (C2SP tlog-checkpoint), plus witness cosignatures (C2SP tlog-cosignature)
+leaves                leaf hashes, 32 bytes each (RFC 6962 tree)
+entries/<n>.json      the attestations
+```
+
+The log operator:
+
+```
+quorum log init log --key keys/log.pem --origin example.org/hello-log   # prints the log's verifier key
+quorum log add log --key keys/log.pem --rebuilder alice --release 1.0 feed/1.0/alice/attestation.dsse.json
+# guix.sigs: … all.SHA256SUMS --signature all.SHA256SUMS.asc
+```
+
+Independent witnesses check that the log only grew since they last looked,
+and cosign. The operator attaches their lines:
+
+```
+quorum log vkey --key keys/w1.pem --name w1.example --witness            # once: the witness's verifier key
+quorum log witness https://example.org/log --log-key <log vkey> --name w1.example \
+    --key keys/w1.pem --state w1-state.json --out w1.cosig
+quorum log attach log w1.cosig w2.cosig
+```
+
+Users add the log to the project:
+
+```
+quorum project add hello … --log https://example.org/log --log-key <log vkey> \
+    --witness <w1 vkey> --witness <w2 vkey>      # --witness-threshold: default all
+```
+
+`quorum check` then verifies the checkpoint (the log's signature and the
+witness threshold), that the leaves add up to its root, and that the log
+extends the one it saw last time (else `FORK`). A rebuilder's `OK` counts
+only if their exact attestation is in the log (else `NOT LOGGED`). A
+`MISMATCH` fails the check either way.
+
+`quorum log monitor` reads every entry, verifies the ones by your pinned
+rebuilders, and reports `EQUIVOCATION` (a rebuilder signed two hashes for one
+file), `DISAGREEMENT` (rebuilders differ about a file) and `MISLABELLED`
+(an attestation logged under another release).
+
+Checked against Go's reference code (`golang.org/x/mod/sumdb/note` and
+`sumdb/tlog`): it accepts quorum's verifier keys and checkpoint signatures,
+and computes the same tree root. Cosignatures follow C2SP tlog-cosignature
+but haven't been checked against another implementation. v0 downloads all
+leaf hashes (fine for some 100,000 entries); C2SP tiles would scale further.
+
 ## Not yet (see the charter)
 
-- **Transparency (M3).** Attestations aren't in a public log yet, so a
-  rebuilder could sign different hashes for different audiences unnoticed.
 - **Reproducible builds of quorum itself (M4).** Until then, verify the first
   copy some other way, or build it from source.
 - One person could pin two keys under two names; pin people you know are
