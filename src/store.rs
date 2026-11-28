@@ -30,6 +30,10 @@ pub struct ProjectFile {
     pub release_prefix: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub threshold: Option<usize>,
+    /// The project's TUF repository (https:// or a directory): which release
+    /// is the latest. Its pinned and updated metadata lives in `tuf/`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tuf: Option<String>,
     #[serde(default, rename = "rebuilder")]
     pub rebuilders: Vec<Rebuilder>,
 }
@@ -143,6 +147,11 @@ impl Project {
 
     pub fn threshold(&self) -> usize {
         self.file.threshold.unwrap_or(DEFAULT_THRESHOLD)
+    }
+
+    /// Trusted TUF metadata: the pinned root, then whatever updates verified.
+    pub fn tuf_dir(&self) -> PathBuf {
+        self.dir.join("tuf")
     }
 
     pub fn key_path(&self, rebuilder: &str) -> PathBuf {

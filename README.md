@@ -139,10 +139,59 @@ On Windows, HTTPS goes through SChannel and the Windows certificate store;
 elsewhere through rustls. TLS only protects the download: trust comes from
 the signatures.
 
+## Freshness: is this the latest release?
+
+Rebuilders' signatures say a file is genuine, not that it's current: an old
+release with a known hole stays genuinely attested forever. A project can
+also publish a [TUF](https://theupdateframework.io/) repository whose one
+target, `release.json`, says which release is the latest. Its timestamp is
+signed again daily, so a server that stops updating, or replays old data,
+gets noticed.
+
+The project, once:
+
+```
+quorum keygen keys/root        # keep offline
+quorum keygen keys/targets; quorum keygen keys/snapshot; quorum keygen keys/timestamp
+quorum tuf init tuf --root-key keys/root.pem --targets-key keys/targets.pub.pem \
+    --snapshot-key keys/snapshot.pub.pem --timestamp-key keys/timestamp.pub.pem
+# prints: Users pin it with: --tuf-root-sha256 <hex>. Publish that on your website too.
+```
+
+For each release, and daily (cron, CI):
+
+```
+quorum tuf release tuf --release 2.0 --targets-key keys/targets.pem \
+    --snapshot-key keys/snapshot.pem --timestamp-key keys/timestamp.pem
+quorum tuf refresh tuf --timestamp-key keys/timestamp.pem      # daily; add --snapshot-key weekly
+```
+
+Publish the `tuf/` folder (`1.root.json`, `timestamp.json`, `snapshot.json`,
+`targets.json`, `targets/release.json`). Users add it to the project:
+
+```
+quorum project add hello --feed in-toto --source https://example.org/feed \
+    --release-prefix hello- --tuf https://example.org/tuf --tuf-root-sha256 <hex>
+```
+
+From then on, `quorum check` first updates the TUF metadata, following the
+specification's client workflow: it follows root key rotations
+(`quorum tuf rotate-root`), checks every role's signature threshold, lengths
+and hashes, and refuses:
+
+- `OUTDATED`: the file is from a release that isn't the latest
+  (`--allow-old` checks it anyway, on purpose);
+- `FROZEN`: expired metadata;
+- `ROLLBACK`: versions lower than ones it has seen;
+- signatures from keys the role doesn't have, and roots the trusted root didn't sign.
+
+Supported: Ed25519 and ECDSA P-256 keys, consistent snapshots (when reading),
+top-level targets only (no delegations). Written by `quorum tuf`: Ed25519,
+no consistent snapshots. Reading repositories made by python-tuf or tuf-on-ci
+should work but hasn't been tested.
+
 ## Not yet (see the charter)
 
-- **Freshness (M2).** Nothing stops someone from serving you an *older*,
-  genuinely attested release. TUF metadata will.
 - **Transparency (M3).** Attestations aren't in a public log yet, so a
   rebuilder could sign different hashes for different audiences unnoticed.
 - **Reproducible builds of quorum itself (M4).** Until then, verify the first
