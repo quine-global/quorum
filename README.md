@@ -77,8 +77,11 @@ quorum check -p hello hello-1.0.exe
 For `in-toto`, a rebuilder's key is an SPKI PEM public key: Ed25519 (what
 `quorum keygen` makes), or ECDSA P-256 with SHA-256, DER or raw signatures
 (what cosign and much other tooling use). Its fingerprint is the SHA-256 of
-the key's DER encoding, so anyone can check it without quorum:
-`openssl pkey -pubin -in key.pem -outform DER | sha256sum`.
+the key's DER encoding, which is what the PEM file holds in base64, so
+anyone can check it without quorum:
+`grep -v -- ----- key.pem | base64 -d | sha256sum`, or
+`openssl pkey -pubin -in key.pem -outform DER | sha256sum` (Ed25519 needs
+OpenSSL 1.1.1 or later; macOS's LibreSSL can't read it).
 
 Any in-toto Statement counts, whatever its predicate (SLSA provenance, say):
 what matters is its subjects, the file names and their SHA-256. Statements
