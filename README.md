@@ -247,10 +247,29 @@ and computes the same tree root. Cosignatures follow C2SP tlog-cosignature
 but haven't been checked against another implementation. v0 downloads all
 leaf hashes (fine for some 100,000 entries); C2SP tiles would scale further.
 
+## Reproducible: rebuild quorum.exe yourself
+
+`quorum.exe` builds byte for byte the same on any Linux machine with Nix:
+
+```
+nix build github:quine-global/quorum/<commit>#windows
+sha256sum result/bin/quorum.exe
+```
+
+It uses the official Rust toolchain with the Windows target's standard
+library (fenix, pinned by `flake.lock`), linked by zig, with the crates
+vendored from `Cargo.lock` and build paths remapped. At commit `21161095`,
+two machines (and one of them twice, `nix build --rebuild`) got
+`ed426feea1487d925651a120b28cbc1e7ad51cd74661f29bdc3813c88c3a3574`, and that
+exact file passes a Bitcoin Core check on Windows.
+
+So the verifier can be verified the same way: rebuild it, compare, and
+trust it once enough people you trust got the same hash.
+
 ## Not yet (see the charter)
 
-- **Reproducible builds of quorum itself (M4).** Until then, verify the first
-  copy some other way, or build it from source.
+- **Attested releases of quorum (M5).** Rebuilders don't publish signed
+  attestations of quorum's own builds yet.
 - One person could pin two keys under two names; pin people you know are
   distinct.
 - Tested against: Bitcoin Core 32.1 and 22.0 (guix.sigs), its own
