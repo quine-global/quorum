@@ -705,6 +705,9 @@ fn keygen(prefix: &Path) -> Result<()> {
             bail!("{} exists; not overwriting a key", f.display());
         }
     }
+    if let Some(dir) = secret.parent().filter(|d| !d.as_os_str().is_empty()) {
+        std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+    }
     let mut seed = [0u8; 32];
     getrandom::fill(&mut seed).map_err(|e| anyhow::anyhow!("no randomness: {e}"))?;
     let sk = ed25519_dalek::SigningKey::from_bytes(&seed);
