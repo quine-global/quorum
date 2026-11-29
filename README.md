@@ -39,22 +39,31 @@ key you already hold): pinning means trusting what they sign.
 
 ## Example: your own project
 
-Rebuilders make a key once, then attest each release they rebuild:
+Rebuilders sign with [cosign](https://github.com/sigstore/cosign) (in
+`nix develop`): a key once, then for each release they rebuild, quorum
+writes what they're vouching for and cosign signs it:
 
 ```
-quorum keygen keys/alice          # keys/alice.pem (secret), keys/alice.pub.pem
-quorum attest --key keys/alice.pem --release 1.0 \
-    --out feed/1.0/alice/attestation.dsse.json  hello-1.0.exe
+cosign generate-key-pair --output-key-prefix keys/alice    # keys/alice.key (secret), keys/alice.pub
+cosign signing-config create --out offline.json            # once: no public log, no timestamp server
+quorum statement --release 1.0 --out statement.json hello-1.0.exe
+cosign attest-blob --statement statement.json --key keys/alice.key \
+    --signing-config offline.json --bundle feed/1.0/alice/attestation.sigstore.json
 ```
+
+The empty signing config keeps the attestation private: without it, cosign
+also publishes it to Sigstore's public Rekor log. quorum checks the
+signature against the keys you pinned either way, not Rekor or
+certificates.
 
 The project publishes the feed (a git repo, a web server, a shared folder):
 
 ```
 feed/
-  builder-keys/alice.pem
+  builder-keys/alice.pem          (keys/alice.pub)
   builder-keys/bob.pem
-  1.0/alice/attestation.dsse.json
-  1.0/bob/attestation.dsse.json
+  1.0/alice/attestation.sigstore.json
+  1.0/bob/attestation.sigstore.json
 ```
 
 Users:
@@ -72,11 +81,10 @@ quorum check -p hello hello-1.0.exe
 | Feed | Layout | Signatures |
 |---|---|---|
 | `guix-sigs` | `<release>/<rebuilder>/all.SHA256SUMS{,.asc}` (else `noncodesigned.*`), keys in `builder-keys/<rebuilder>.gpg`: Bitcoin Core's [guix.sigs](https://github.com/bitcoin-core/guix.sigs) | OpenPGP, detached |
-| `in-toto` | `<release>/<rebuilder>/attestation.dsse.json`, keys in `builder-keys/<rebuilder>.pem` | [DSSE](https://github.com/secure-systems-lab/dsse) envelopes holding [in-toto Statements](https://github.com/in-toto/attestation) |
+| `in-toto` | `<release>/<rebuilder>/attestation.sigstore.json` (a Sigstore bundle, as `cosign attest-blob --bundle` writes) or `attestation.dsse.json` (a bare envelope), keys in `builder-keys/<rebuilder>.pem` | [DSSE](https://github.com/secure-systems-lab/dsse) envelopes holding [in-toto Statements](https://github.com/in-toto/attestation) |
 
-For `in-toto`, a rebuilder's key is an SPKI PEM public key: Ed25519 (what
-`quorum keygen` makes), or ECDSA P-256 with SHA-256, DER or raw signatures
-(what cosign and much other tooling use). Its fingerprint is the SHA-256 of
+For `in-toto`, a rebuilder's key is an SPKI PEM public key: ECDSA P-256
+with SHA-256, DER or raw signatures (what cosign makes), or Ed25519. Its fingerprint is the SHA-256 of
 the key's DER encoding, which is what the PEM file holds in base64, so
 anyone can check it without quorum:
 `grep -v -- ----- key.pem | base64 -d | sha256sum`, or
@@ -85,7 +93,7 @@ OpenSSL 1.1.1 or later; macOS's LibreSSL can't read it).
 
 Any in-toto Statement counts, whatever its predicate (SLSA provenance, say):
 what matters is its subjects, the file names and their SHA-256. Statements
-from `quorum attest` also carry the release
+from `quorum statement` also carry the release
 (`https://quineglobal.com/quorum/rebuild/v0`), and an attestation moved to
 another release's folder is refused (`WRONG RELEASE`).
 
@@ -150,12 +158,15 @@ gets noticed.
 
 The repository is made with [tuftool](https://github.com/awslabs/tough/tree/develop/tuftool)
 (awslabs' tough, which Bottlerocket's updates use), pinned in `flake.nix`.
-tuftool takes Ed25519 keys as DER: `grep -v -- ----- k.pem | base64 -d > k.der`.
+Keys are Ed25519, PKCS#8: PEM for `quorum tuf refresh`, DER for tuftool.
 
 The project, once (keep the root key offline):
 
 ```
-for r in root targets snapshot timestamp; do quorum keygen keys/$r; done   # then the .der files
+for r in root targets snapshot timestamp; do
+  openssl genpkey -algorithm ed25519 -out keys/$r.pem    # OpenSSL 1.1.1+, not LibreSSL
+  openssl pkey -in keys/$r.pem -outform DER -out keys/$r.der
+done
 tuftool root init root.json && tuftool root expire root.json 'in 52 weeks'
 for r in root targets snapshot timestamp; do
   tuftool root set-threshold root.json $r 1
@@ -248,7 +259,7 @@ the batch, with the witnesses in a
 [policy file](https://git.glasklar.is/sigsum/core/sigsum-go/-/blob/main/doc/policy.md):
 
 ```
-quorum log entry --rebuilder alice --release 1.0 feed/1.0/alice/attestation.dsse.json --out new/alice
+quorum log entry --rebuilder alice --release 1.0 feed/1.0/alice/attestation.sigstore.json --out new/alice
 # guix.sigs: … all.SHA256SUMS --signature all.SHA256SUMS.asc
 posix-oneshot --storage_dir log --private_key log.key --entries 'new/*' --witness_policy_file policy
 ```
@@ -317,6 +328,6 @@ trust it once enough people you trust got the same hash.
   attestations of quorum's own builds yet.
 - One person could pin two keys under two names; pin people you know are
   distinct.
-- Tested against: Bitcoin Core 32.1 and 22.0 (guix.sigs), its own
-  attestations, ECDSA P-256 signatures made with LibreSSL, on macOS and
-  Windows. Not yet against attestations made by cosign itself.
+- Tested against: Bitcoin Core 32.1 and 22.0 (guix.sigs), attestations
+  signed by cosign 3.1.6 (the tests, from the flake), ECDSA P-256 signatures made with
+  LibreSSL, on macOS and Windows.

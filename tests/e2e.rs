@@ -3,8 +3,10 @@
 //!   (tests/fixtures). The release files are too big to keep, so a stand-in is
 //!   checked under a release file's name: MISMATCH (rather than BAD SIGNATURE)
 //!   shows that the signature verified.
-//! - an in-toto feed built here: rebuilders with `quorum keygen` keys and an
-//!   ECDSA P-256 one, publishing `quorum attest` envelopes.
+//! - an in-toto feed built here: rebuilders signing `quorum statement` with
+//!   cosign (Sigstore bundles), and one publishing a bare DSSE envelope.
+
+mod common;
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -199,31 +201,14 @@ fn guix_unlisted_and_missing() {
 
 // ── in-toto ─────────────────────────────────────────────────────────────────
 
-/// A feed for project "hello": rebuilders alice and bob (quorum keygen),
+/// A feed for project "hello": rebuilders alice and bob (cosign keys),
 /// both attesting hello-1.0.exe for release 1.0.
 fn intoto_env(name: &str) -> Env {
     let env = Env::new(name);
     let artifact = env.write("dl/hello-1.0.exe", b"MZ hello, reproducibly\n");
     for who in ["alice", "bob"] {
-        env.ok(&["keygen", &env.path(&format!("keys/{who}"))]);
-        std::fs::create_dir_all(env.dir.join("feed/builder-keys")).unwrap();
-        std::fs::copy(
-            env.dir.join(format!("keys/{who}.pub.pem")),
-            env.dir.join(format!("feed/builder-keys/{who}.pem")),
-        )
-        .unwrap();
-        let att = env.path(&format!("feed/1.0/{who}/attestation.dsse.json"));
-        std::fs::create_dir_all(Path::new(&att).parent().unwrap()).unwrap();
-        env.ok(&[
-            "attest",
-            "--key",
-            &env.path(&format!("keys/{who}.pem")),
-            "--release",
-            "1.0",
-            "--out",
-            &att,
-            &artifact,
-        ]);
+        common::rebuilder_key(&env.dir, who);
+        common::attest(&env.dir, who, "1.0", &[&artifact]);
     }
     env.ok(&[
         "project",
@@ -267,19 +252,23 @@ fn intoto_changed_file_fails() {
 #[test]
 fn intoto_tampered_or_foreign_envelopes_dont_count() {
     let env = intoto_env("i-tamper");
-    // bob's envelope, presented as alice's: names bob's key.
+    // bob's bundle, presented as alice's: names bob's key.
     std::fs::copy(
-        env.dir.join("feed/1.0/bob/attestation.dsse.json"),
-        env.dir.join("feed/1.0/alice/attestation.dsse.json"),
+        env.dir.join("feed/1.0/bob/attestation.sigstore.json"),
+        env.dir.join("feed/1.0/alice/attestation.sigstore.json"),
     )
     .unwrap();
     // bob's payload edited (a subject's name changed): the signature breaks.
-    let p = env.dir.join("feed/1.0/bob/attestation.dsse.json");
+    let p = env.dir.join("feed/1.0/bob/attestation.sigstore.json");
     let mut v: serde_json::Value = serde_json::from_slice(&std::fs::read(&p).unwrap()).unwrap();
     use base64::Engine;
     let b64 = base64::engine::general_purpose::STANDARD;
-    let payload = String::from_utf8(b64.decode(v["payload"].as_str().unwrap()).unwrap()).unwrap();
-    v["payload"] = b64
+    let payload = String::from_utf8(
+        b64.decode(v["dsseEnvelope"]["payload"].as_str().unwrap())
+            .unwrap(),
+    )
+    .unwrap();
+    v["dsseEnvelope"]["payload"] = b64
         .encode(payload.replace("hello-1.0.exe", "hello-1.0.EXE"))
         .into();
     std::fs::write(&p, serde_json::to_vec(&v).unwrap()).unwrap();
@@ -298,9 +287,13 @@ fn intoto_an_attestation_moved_to_another_release_is_refused() {
     let env = intoto_env("i-release");
     // The same bytes, offered as release 2.0 with alice's 1.0 attestation.
     let renamed = env.write("dl2/hello-2.0.exe", b"MZ hello, reproducibly\n");
-    let att = env.dir.join("feed/1.0/alice/attestation.dsse.json");
+    let att = env.dir.join("feed/1.0/alice/attestation.sigstore.json");
     std::fs::create_dir_all(env.dir.join("feed/2.0/alice")).unwrap();
-    std::fs::copy(&att, env.dir.join("feed/2.0/alice/attestation.dsse.json")).unwrap();
+    std::fs::copy(
+        &att,
+        env.dir.join("feed/2.0/alice/attestation.sigstore.json"),
+    )
+    .unwrap();
     let s = out(&env.q(&["check", "-p", "hello", &renamed]));
     assert!(line(&s, "alice").contains("WRONG RELEASE"), "{s}");
     assert!(line(&s, "bob").contains("NO ATTESTATION"), "{s}");
@@ -309,14 +302,14 @@ fn intoto_an_attestation_moved_to_another_release_is_refused() {
 #[test]
 fn intoto_threshold_counts_only_good_ones() {
     let env = intoto_env("i-threshold");
-    std::fs::remove_file(env.dir.join("feed/1.0/bob/attestation.dsse.json")).unwrap();
+    std::fs::remove_file(env.dir.join("feed/1.0/bob/attestation.sigstore.json")).unwrap();
     let o = env.q(&["check", "-p", "hello", &env.path("dl/hello-1.0.exe")]);
     assert_eq!(o.status.code(), Some(1));
     assert!(out(&o).contains("FAIL: only 1 pinned rebuilder(s) vouch"));
 }
 
-/// An ECDSA P-256 rebuilder signing the way cosign does: SHA-256 over the
-/// DSSE PAE, DER-encoded signature, SPKI PEM public key.
+/// A rebuilder publishing a bare DSSE envelope with another tool's Statement
+/// (SLSA provenance, no quorum predicate), ECDSA P-256, DER signature.
 #[test]
 fn intoto_p256_rebuilder_counts() {
     use base64::Engine;

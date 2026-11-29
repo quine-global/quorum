@@ -10,6 +10,8 @@
 //!   go install filippo.io/torchwood/cmd/{litewitness,witnessctl}@v0.10.0
 //! `nix develop` has them.
 
+mod common;
+
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
@@ -17,16 +19,7 @@ use std::time::{Duration, Instant};
 
 const ORIGIN: &str = "example.org/hello-log";
 
-fn tool(name: &str) -> PathBuf {
-    let var = name.to_uppercase().replace('-', "_");
-    if let Some(p) = std::env::var_os(&var) {
-        return p.into();
-    }
-    std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
-        .map(|d| d.join(name))
-        .find(|p| p.is_file())
-        .unwrap_or_else(|| panic!("{name} not found: install it (see tests/tlog.rs) or set ${var}"))
-}
+use common::tool;
 
 fn run(cmd: &mut Command) -> Output {
     let o = cmd.output().unwrap();
@@ -227,12 +220,7 @@ impl Env {
     }
 
     fn attest(&self, who: &str, files: &[&str]) {
-        let out = self.p(&format!("feed/1.0/{who}/attestation.dsse.json"));
-        std::fs::create_dir_all(Path::new(&out).parent().unwrap()).unwrap();
-        let key = self.p(&format!("keys/{who}.pem"));
-        let mut args = vec!["attest", "--key", &key, "--release", "1.0", "--out", &out];
-        args.extend(files);
-        self.ok(&args);
+        common::attest(&self.dir, who, "1.0", files);
     }
 
     /// Logs the rebuilders' current attestations, in order, into `log` with
@@ -249,7 +237,7 @@ impl Env {
                 w,
                 "--release",
                 "1.0",
-                &self.p(&format!("feed/1.0/{w}/attestation.dsse.json")),
+                &self.p(&format!("feed/1.0/{w}/attestation.sigstore.json")),
                 "--out",
                 &batch.join(format!("{i:03}")).to_string_lossy(),
             ]);
@@ -300,7 +288,7 @@ fn setup(name: &str) -> Env {
         witnesses: vec![],
     };
     for k in ["alice", "bob"] {
-        env.ok(&["keygen", &env.p(&format!("keys/{k}"))]);
+        common::rebuilder_key(&env.dir, k);
     }
     let out = env.ok(&[
         "log",
@@ -315,10 +303,6 @@ fn setup(name: &str) -> Env {
         Witness::start(&env.dir, "w1"),
         Witness::start(&env.dir, "w2"),
     ];
-    for who in ["alice", "bob"] {
-        let pem = std::fs::read(env.dir.join(format!("keys/{who}.pub.pem"))).unwrap();
-        env.write(&format!("feed/builder-keys/{who}.pem"), &pem);
-    }
     let file = env.write("dl/hello-1.0.exe", b"MZ hello 1.0\n");
     env.attest("alice", &[&file]);
     env.attest("bob", &[&file]);

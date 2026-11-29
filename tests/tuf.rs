@@ -6,21 +6,12 @@
 //! Needs tuftool on PATH (or $TUFTOOL): `cargo install --locked tuftool@0.17.0`;
 //! `nix develop` has it.
 
+mod common;
+
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
-use base64::Engine;
-
-fn tool(name: &str) -> PathBuf {
-    let var = name.to_uppercase().replace('-', "_");
-    if let Some(p) = std::env::var_os(&var) {
-        return p.into();
-    }
-    std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
-        .map(|d| d.join(name))
-        .find(|p| p.is_file())
-        .unwrap_or_else(|| panic!("{name} not found: install it (see tests/tuf.rs) or set ${var}"))
-}
+use common::tool;
 
 struct Env {
     dir: PathBuf,
@@ -65,18 +56,7 @@ impl Env {
             format!("MZ hello {v}\n").as_bytes(),
         );
         for who in ["alice", "bob"] {
-            let out = self.p(&format!("feed/{v}/{who}/attestation.dsse.json"));
-            std::fs::create_dir_all(Path::new(&out).parent().unwrap()).unwrap();
-            self.ok(&[
-                "attest",
-                "--key",
-                &self.p(&format!("keys/{who}.pem")),
-                "--release",
-                v,
-                "--out",
-                &out,
-                &file,
-            ]);
+            common::attest(&self.dir, who, v, &[&file]);
         }
         file
     }
@@ -92,14 +72,12 @@ impl Env {
         String::from_utf8_lossy(&o.stdout).into_owned()
     }
 
-    /// tuftool takes Ed25519 keys as DER, not PEM.
+    /// An Ed25519 key (keys/<key>.pem, for quorum tuf refresh) as DER, for tuftool.
     fn der(&self, key: &str) -> String {
-        let pem = std::fs::read_to_string(self.dir.join(format!("keys/{key}.pem"))).unwrap();
-        let b64: String = pem.lines().filter(|l| !l.starts_with("-----")).collect();
-        let der = base64::engine::general_purpose::STANDARD
-            .decode(b64)
-            .unwrap();
-        self.write(&format!("keys/{key}.der"), &der)
+        if !self.dir.join(format!("keys/{key}.der")).exists() {
+            common::ed25519_key(&self.dir, key);
+        }
+        self.p(&format!("keys/{key}.der"))
     }
 
     /// The highest version of `role` in the repository so far.
@@ -237,12 +215,8 @@ fn setup(name: &str) -> Env {
     let dir = std::env::temp_dir().join(format!("quorum-tuf-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let env = Env { dir };
-    for k in ["root", "targets", "snapshot", "timestamp", "alice", "bob"] {
-        env.ok(&["keygen", &env.p(&format!("keys/{k}"))]);
-    }
     for who in ["alice", "bob"] {
-        let pem = std::fs::read(env.dir.join(format!("keys/{who}.pub.pem"))).unwrap();
-        env.write(&format!("feed/builder-keys/{who}.pem"), &pem);
+        common::rebuilder_key(&env.dir, who);
     }
     // The root, with tuftool: one key a role, threshold 1.
     let root = env.p("root.json");
@@ -399,8 +373,6 @@ fn the_root_must_match_its_pin() {
 #[test]
 fn clients_follow_root_rotation_and_refuse_forged_roots() {
     let env = setup("rotate");
-    env.ok(&["keygen", &env.p("keys/root2")]);
-    env.ok(&["keygen", &env.p("keys/timestamp2")]);
     // A forged root v2: the real v1 with its version changed, its signatures kept.
     env.snapshot_repo("before-rotation");
     let md = env.dir.join("feed/tuf/metadata");

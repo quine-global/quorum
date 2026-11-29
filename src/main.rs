@@ -77,8 +77,6 @@ enum Cmd {
         #[command(subcommand)]
         cmd: TrustCmd,
     },
-    /// Make an Ed25519 key pair for signing attestations: <prefix>.pem and <prefix>.pub.pem
-    Keygen { prefix: PathBuf },
     /// Transparency: keep, witness or monitor a log of attestations
     Log {
         #[command(subcommand)]
@@ -89,15 +87,13 @@ enum Cmd {
         #[command(subcommand)]
         cmd: TufCmd,
     },
-    /// Write a signed attestation that you rebuilt these files (for an in-toto feed)
-    Attest {
-        /// Your private key (PKCS#8 PEM, Ed25519), e.g. from `quorum keygen`
-        #[arg(long)]
-        key: PathBuf,
+    /// Write the in-toto Statement that you rebuilt these files, for cosign
+    /// to sign: `cosign attest-blob --statement <it> --key <yours> --bundle
+    /// <release>/<your name>/attestation.sigstore.json`
+    Statement {
         #[arg(long)]
         release: String,
-        /// Where to write it [default: standard output]; publish it as
-        /// <release>/<your name>/attestation.dsse.json
+        /// Where to write it [default: standard output]
         #[arg(long)]
         out: Option<PathBuf>,
         #[arg(required = true)]
@@ -225,15 +221,13 @@ fn run(cli: Cli) -> Result<bool> {
             let mut p = open_project(&home, project.as_deref())?;
             trust_cmd(&mut p, cmd).map(|_| true)
         }
-        Cmd::Keygen { prefix } => keygen(&prefix).map(|_| true),
         Cmd::Tuf { cmd } => tuf_cmd(cmd).map(|_| true),
         Cmd::Log { cmd } => log_cmd(&home, cmd),
-        Cmd::Attest {
-            key,
+        Cmd::Statement {
             release,
             out,
             files,
-        } => attest(&key, &release, out.as_deref(), &files).map(|_| true),
+        } => statement(&release, out.as_deref(), &files).map(|_| true),
     }
 }
 
@@ -897,35 +891,6 @@ pub fn rank(s: &SigStatus) -> u8 {
 
 // ── making attestations ─────────────────────────────────────────────────────
 
-fn keygen(prefix: &Path) -> Result<()> {
-    use ed25519_dalek::pkcs8::{EncodePrivateKey, EncodePublicKey, spki::der::pem::LineEnding};
-    let secret = PathBuf::from(format!("{}.pem", prefix.display()));
-    let public = PathBuf::from(format!("{}.pub.pem", prefix.display()));
-    for f in [&secret, &public] {
-        if f.exists() {
-            bail!("{} exists; not overwriting a key", f.display());
-        }
-    }
-    if let Some(dir) = secret.parent().filter(|d| !d.as_os_str().is_empty()) {
-        std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
-    }
-    let mut seed = [0u8; 32];
-    getrandom::fill(&mut seed).map_err(|e| anyhow::anyhow!("no randomness: {e}"))?;
-    let sk = ed25519_dalek::SigningKey::from_bytes(&seed);
-    let pem = sk.to_pkcs8_pem(LineEnding::LF)?;
-    write_private(&secret, pem.as_bytes())?;
-    let pk = sk.verifying_key().to_public_key_pem(LineEnding::LF)?;
-    std::fs::write(&public, &pk)?;
-    let fpr = keyring::parse(pk.as_bytes())?[0].fingerprint();
-    println!("Private key: {} (keep it secret)", secret.display());
-    println!(
-        "Public key:  {} (publish it as builder-keys/<your name>.pem)",
-        public.display()
-    );
-    println!("Fingerprint: {fpr}");
-    Ok(())
-}
-
 fn write_private(path: &Path, data: &[u8]) -> Result<()> {
     let mut opts = std::fs::OpenOptions::new();
     opts.write(true).create_new(true);
@@ -938,18 +903,8 @@ fn write_private(path: &Path, data: &[u8]) -> Result<()> {
     Ok(())
 }
 
-fn attest(key: &Path, release: &str, out: Option<&Path>, files: &[PathBuf]) -> Result<()> {
-    use ed25519_dalek::pkcs8::{DecodePrivateKey, EncodePublicKey, spki::der::pem::LineEnding};
+fn statement(release: &str, out: Option<&Path>, files: &[PathBuf]) -> Result<()> {
     store::check_name("release", release)?;
-    let pem = std::fs::read_to_string(key).with_context(|| format!("reading {}", key.display()))?;
-    let sk = ed25519_dalek::SigningKey::from_pkcs8_pem(&pem)
-        .context("not an Ed25519 PKCS#8 private key")?;
-    let fpr = keyring::parse(
-        sk.verifying_key()
-            .to_public_key_pem(LineEnding::LF)?
-            .as_bytes(),
-    )?[0]
-        .fingerprint();
     let mut subjects = Vec::new();
     for f in files {
         let name = f
@@ -959,17 +914,17 @@ fn attest(key: &Path, release: &str, out: Option<&Path>, files: &[PathBuf]) -> R
             .into_owned();
         subjects.push((name, sums::sha256_file(f)?));
     }
-    let env = dsse::sign_rebuild(&sk, &fpr, release, &subjects)?;
+    let st = dsse::rebuild_statement(release, &subjects)?;
     match out {
         Some(o) => {
-            std::fs::write(o, &env)?;
+            std::fs::write(o, &st)?;
             eprintln!(
-                "Wrote {} ({} file(s), release {release}, key {fpr}).",
+                "Wrote {} ({} file(s), release {release}); sign it with cosign attest-blob --statement.",
                 o.display(),
                 subjects.len()
             );
         }
-        None => print!("{env}"),
+        None => print!("{st}"),
     }
     Ok(())
 }
@@ -1045,7 +1000,7 @@ enum LogCmd {
         rebuilder: String,
         #[arg(long)]
         release: String,
-        /// attestation.dsse.json, or for guix.sigs a SHA256SUMS file
+        /// attestation.sigstore.json (or .dsse.json), or for guix.sigs a SHA256SUMS file
         attestation: PathBuf,
         /// For guix.sigs: the SHA256SUMS file's .asc
         #[arg(long)]

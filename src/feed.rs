@@ -5,7 +5,8 @@
 //!   builder-keys/<rebuilder>.gpg
 //!
 //! in-toto (quorum's own layout, the same shape):
-//!   <release>/<rebuilder>/attestation.dsse.json           a DSSE envelope, in-toto Statement
+//!   <release>/<rebuilder>/attestation.sigstore.json       a Sigstore bundle (cosign attest-blob --bundle)
+//!   <release>/<rebuilder>/attestation.dsse.json           or a bare DSSE envelope; either way an in-toto Statement
 //!   builder-keys/<rebuilder>.pem                          SPKI PEM public key(s)
 
 use anyhow::{Context, Result};
@@ -65,9 +66,14 @@ impl FeedKind {
                 }
                 Ok(found)
             }
-            FeedKind::InToto => Ok(src
-                .get(&format!("{release}/{rebuilder}/attestation.dsse.json"))?
-                .map(Attestation::Dsse)),
+            FeedKind::InToto => {
+                for f in ["attestation.sigstore.json", "attestation.dsse.json"] {
+                    if let Some(d) = src.get(&format!("{release}/{rebuilder}/{f}"))? {
+                        return Ok(Some(Attestation::Dsse(d)));
+                    }
+                }
+                Ok(None)
+            }
         }
     }
 }

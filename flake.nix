@@ -23,10 +23,12 @@
         f nixpkgs.legacyPackages.${system} fenix.packages.${system});
       everywhere = nixpkgs.lib.genAttrs (systems ++ [ "aarch64-darwin" "x86_64-darwin" ]);
 
-      # The producer side is off the shelf: Tessera writes the transparency
-      # log, litewitness cosigns it, tuftool makes the TUF repository. Pinned
-      # here for the tests and for whoever runs them.
+      # The producer side is off the shelf: cosign signs rebuilders'
+      # attestations, Tessera writes the transparency log, litewitness
+      # cosigns it, tuftool makes the TUF repository. Pinned here (cosign by
+      # flake.lock's nixpkgs) for the tests and for whoever runs them.
       tools = pkgs: {
+        inherit (pkgs) cosign;
         posix-oneshot = pkgs.buildGoModule {
           pname = "tessera-posix-oneshot";
           version = "1.0.4";

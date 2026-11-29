@@ -2,7 +2,7 @@
 //!
 //! - OpenPGP certificates (guix.sigs): fingerprint as GnuPG prints it, 40 hex.
 //! - Ed25519 and ECDSA P-256 public keys as SPKI PEM (`-----BEGIN PUBLIC KEY-----`,
-//!   what OpenSSL, cosign and `quorum keygen` write): fingerprint is the SHA-256
+//!   what OpenSSL and cosign write): fingerprint is the SHA-256
 //!   of the key's DER encoding, 64 hex.
 
 use std::time::SystemTime;
