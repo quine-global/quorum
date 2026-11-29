@@ -69,32 +69,8 @@
           doCheck = false; # its integration tests want AWS
         };
       };
-    in
-    {
-      devShells = everywhere (system:
-        let pkgs = nixpkgs.legacyPackages.${system}; in {
-          default = pkgs.mkShell {
-            packages = builtins.attrValues (tools pkgs) ++ [ pkgs.openssh ];
-          };
-        });
-
-      # cargo test, the transparency log tests against the real Tessera and litewitness.
-      checks = everywhere (system:
-        let pkgs = nixpkgs.legacyPackages.${system}; in {
-          tests = pkgs.rustPlatform.buildRustPackage {
-            pname = "quorum-tests";
-            version = (builtins.fromTOML (builtins.readFile ./Cargo.toml)).package.version;
-            src = pkgs.lib.fileset.toSource {
-              root = ./.;
-              fileset = pkgs.lib.fileset.unions [ ./Cargo.toml ./Cargo.lock ./src ./tests ];
-            };
-            cargoLock.lockFile = ./Cargo.lock;
-            nativeCheckInputs = builtins.attrValues (tools pkgs) ++ [ pkgs.openssh ];
-            buildType = "debug";
-          };
-        });
-
-      packages = forAll (pkgs: fx:
+      # Linux only: quorum.exe, reproducibly.
+      windowsPackages = forAll (pkgs: fx:
         let
           target = "x86_64-pc-windows-gnu";
           toolchain = fx.combine [
@@ -147,6 +123,58 @@
             dontFixup = true;
           };
           default = windows;
-        } // tools pkgs);
+        });
+    in
+    {
+      devShells = everywhere (system:
+        let pkgs = nixpkgs.legacyPackages.${system}; in {
+          default = pkgs.mkShell {
+            packages = builtins.attrValues (tools pkgs) ++ [ pkgs.openssh ];
+          };
+        });
+
+      # cargo test, the transparency log tests against the real Tessera and litewitness.
+      checks = everywhere (system:
+        let pkgs = nixpkgs.legacyPackages.${system}; in {
+          tests = pkgs.rustPlatform.buildRustPackage {
+            pname = "quorum-tests";
+            version = (builtins.fromTOML (builtins.readFile ./Cargo.toml)).package.version;
+            src = pkgs.lib.fileset.toSource {
+              root = ./.;
+              fileset = pkgs.lib.fileset.unions [ ./Cargo.toml ./Cargo.lock ./src ./tests ];
+            };
+            cargoLock.lockFile = ./Cargo.lock;
+            nativeCheckInputs = builtins.attrValues (tools pkgs) ++ [ pkgs.openssh ];
+            buildType = "debug";
+          };
+        });
+
+
+      # Every system: quorum itself, the producer-side tools, and a
+      # rebuilder's one command (contrib/rebuild.sh, docs/REBUILDER.md).
+      packages = nixpkgs.lib.recursiveUpdate
+        (everywhere (system:
+          let
+            pkgs = nixpkgs.legacyPackages.${system};
+            quorum = pkgs.rustPlatform.buildRustPackage {
+              pname = "quorum";
+              version = (builtins.fromTOML (builtins.readFile ./Cargo.toml)).package.version;
+              src = pkgs.lib.fileset.toSource {
+                root = ./.;
+                fileset = pkgs.lib.fileset.unions [ ./Cargo.toml ./Cargo.lock ./src ];
+              };
+              cargoLock.lockFile = ./Cargo.lock;
+              doCheck = false; # checks.tests
+            };
+          in
+          tools pkgs // {
+            inherit quorum;
+            rebuild = pkgs.writeShellApplication {
+              name = "rebuild";
+              runtimeInputs = [ quorum pkgs.cosign (tools pkgs).posix-oneshot pkgs.coreutils pkgs.findutils ];
+              text = builtins.readFile ./contrib/rebuild.sh;
+            };
+          }))
+        windowsPackages;
     };
 }

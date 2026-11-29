@@ -329,6 +329,11 @@ Tessera's tiles), one machine twice got
 So the verifier can be verified the same way: rebuild it, compare, and
 trust it once enough people you trust got the same hash.
 
+## Rebuilders
+
+To rebuild releases and attest them: [docs/REBUILDER.md](docs/REBUILDER.md),
+one command (`nix run github:quine-global/quorum#rebuild`).
+
 ## Not yet (see the charter)
 
 - **Attested releases of quorum (M5).** Rebuilders don't publish signed
