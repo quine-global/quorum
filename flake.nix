@@ -28,7 +28,8 @@
       # cosigns it, tuftool makes the TUF repository. Pinned here (cosign by
       # flake.lock's nixpkgs) for the tests and for whoever runs them.
       tools = pkgs: {
-        inherit (pkgs) cosign;
+        # quorum's own runtime need: GnuPG checks OpenPGP feeds (guix.sigs).
+        inherit (pkgs) cosign gnupg;
         posix-oneshot = pkgs.buildGoModule {
           pname = "tessera-posix-oneshot";
           version = "1.0.4";

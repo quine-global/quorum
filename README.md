@@ -8,8 +8,12 @@ trust store, you pin the rebuilders you believe (by key fingerprint) and set a
 threshold. A file passes when at least *threshold* pinned rebuilders signed
 its exact hash, and none of them signed a different one.
 
-It's a single executable with no GnuPG or Python, so it runs on a stock
-Windows machine, as well as Linux and macOS. It's milestone M1 of
+It's a single executable (no Python), on Windows, Linux and macOS. OpenPGP
+feeds (Bitcoin Core's guix.sigs) are checked by GnuPG: `gpg` on PATH, else,
+on Windows, Gpg4win's or the one that comes with Git for Windows, which it
+finds by itself (or `$QUORUM_GPG`). Each check runs in an empty, throwaway
+GnuPG home, so nothing in your own keyring counts. in-toto feeds need
+nothing else. It's milestone M1 of
 [quine-global/charter](https://github.com/quine-global/charter): user-chosen
 trust for Windows software.
 
@@ -142,6 +146,9 @@ For Windows, from macOS or Linux, with
 rustup target add x86_64-pc-windows-gnu
 cargo zigbuild --release --target x86_64-pc-windows-gnu
 ```
+
+The tests need the producer-side tools too (cosign, Tessera, litewitness,
+tuftool, GnuPG): `nix develop -c cargo test`, or `nix flake check`.
 
 On Windows, HTTPS goes through SChannel and the Windows certificate store;
 elsewhere through rustls. TLS only protects the download: trust comes from
