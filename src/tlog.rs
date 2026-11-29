@@ -1,14 +1,16 @@
 //! A transparency log of rebuilders' attestations (charter M3).
 //!
-//! A static, append-only log served as plain files:
+//! The log is a standard C2SP tlog-tiles log, static files written by
+//! Tessera's posix-oneshot (or any tlog-tiles log):
 //!   checkpoint            a signed note (C2SP tlog-checkpoint), with witness cosignatures
-//!   leaves                the leaf hashes, 32 bytes each, in order
-//!   entries/<index>.json  each leaf's data: one attestation, as canonical JSON
+//!   tile/<L>/<N>          Merkle tree hashes (RFC 6962), 256 a tile
+//!   tile/entries/<N>      entry bundles: each entry one attestation, as canonical JSON
 //!
-//! The tree is hashed as RFC 6962. Clients and witnesses download all leaf
-//! hashes (v0: fine for some 100k entries; C2SP tiles would scale further),
-//! check the root against the signed checkpoint, and check the log only
-//! grew since they last looked: the same history for everyone, or a FORK.
+//! quorum is a client only: it checks the checkpoint (the log's signature,
+//! enough witness cosignatures), that the log only grew since it last
+//! looked (or it's a FORK), and reads the leaf hashes, every one checked
+//! against the signed root. `quorum log entry` writes the entry files the
+//! log takes in. Tiles and proofs are Cloudflare's `tlog_tiles` crate.
 
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
@@ -19,12 +21,19 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use tlog_tiles::{
+    Checkpoint, Hash as TlogHash, HashReader, Tile, TileHashReader, TileReader, stored_hash_index,
+};
 
 use crate::cjson;
 use crate::feed::{Attestation, FeedKind};
-use crate::merkle::{self, Hash};
-use crate::note::{self, Checkpoint, Verifier};
+use crate::note::{self, Cosigner};
 use crate::source::Source;
+
+pub type Hash = [u8; 32];
+
+/// Tessera's entry bundles give each entry a 2-byte length.
+pub const MAX_ENTRY: usize = u16::MAX as usize;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LogConfig {
@@ -58,7 +67,14 @@ pub fn entry(kind: FeedKind, rebuilder: &str, release: &str, att: &Attestation) 
         (FeedKind::InToto, Attestation::Dsse(_))
             | (FeedKind::GuixSigs, Attestation::PgpSums { .. })
     ));
-    cjson::encode(&v)
+    let e = cjson::encode(&v)?;
+    if e.len() > MAX_ENTRY {
+        bail!(
+            "the attestation makes a {}-byte log entry; logs take at most {MAX_ENTRY}",
+            e.len()
+        );
+    }
+    Ok(e)
 }
 
 pub struct Parsed {
@@ -90,11 +106,69 @@ pub fn parse_entry(data: &[u8]) -> Result<Parsed> {
     })
 }
 
-fn split_leaves(data: &[u8]) -> Result<Vec<Hash>> {
-    if !data.len().is_multiple_of(32) {
-        bail!("the leaves file isn't a whole number of hashes");
+/// The leaf hash of an entry (RFC 6962), as the log's tiles hold it.
+pub fn leaf_hash(entry: &[u8]) -> Hash {
+    tlog_tiles::record_hash(entry).0
+}
+
+// ── reading tiles (c2sp.org/tlog-tiles) ─────────────────────────────────────
+
+/// A tile's path: `tile/<level>/<n>`, `<n>` in 3-digit groups (`x001/234`),
+/// with `.p/<width>` for a partial tile.
+fn tile_path(level: &str, n: u64, width: u32) -> String {
+    let mut n_str = format!("{:03}", n % 1000);
+    let mut n = n;
+    while n >= 1000 {
+        n /= 1000;
+        n_str = format!("x{:03}/{n_str}", n % 1000);
     }
-    Ok(data.chunks(32).map(|c| c.try_into().unwrap()).collect())
+    let partial = if width < 256 {
+        format!(".p/{width}")
+    } else {
+        String::new()
+    };
+    format!("tile/{level}/{n_str}{partial}")
+}
+
+/// Fetches a tile; a partial tile a log has since replaced by the full one
+/// (allowed by the spec) is read from the full one.
+fn get_tile(src: &Source, level: &str, n: u64, width: u32) -> Result<Vec<u8>> {
+    let path = tile_path(level, n, width);
+    if let Some(d) = src.get(&path)? {
+        return Ok(d);
+    }
+    if width < 256
+        && let Some(d) = src.get(&tile_path(level, n, 256))?
+    {
+        return Ok(d);
+    }
+    bail!("the log serves no {path}")
+}
+
+struct Tiles<'a>(&'a Source);
+
+impl TileReader for Tiles<'_> {
+    fn height(&self) -> u8 {
+        8 // tlog-tiles: 256 hashes a tile
+    }
+
+    fn read_tiles(&self, tiles: &[Tile]) -> Result<Vec<Vec<u8>>, tlog_tiles::Error> {
+        tiles
+            .iter()
+            .map(|t| {
+                let want = t.width() as usize * 32;
+                let mut d = get_tile(self.0, &t.level().to_string(), t.level_index(), t.width())
+                    .map_err(|e| tlog_tiles::Error::InvalidInput(format!("{e:#}")))?;
+                if d.len() < want {
+                    return Err(tlog_tiles::Error::InvalidTile);
+                }
+                d.truncate(want);
+                Ok(d)
+            })
+            .collect()
+    }
+
+    fn save_tiles(&self, _: &[Tile], _: &[Vec<u8>]) {}
 }
 
 /// The log as it stands, verified: every leaf hash, under a checkpoint
@@ -106,56 +180,51 @@ pub struct View {
 }
 
 /// Fetches and verifies the log. With `state` (a file holding the last
-/// verified size and root), also checks that the log only grew since, and
-/// records the new head.
+/// verified size and root), also checks that the log only grew since (a
+/// consistency proof, from the tiles), and records the new head.
 pub fn fetch(cfg: &LogConfig, state: Option<&Path>) -> Result<View> {
     let src = Source::parse(&cfg.url);
-    let log = Verifier::parse(&cfg.key).context("the log's key")?;
-    if log.is_witness() {
-        bail!("the log key {} is a witness key (cosignature/v1)", log.name);
-    }
-    let witnesses: Vec<Verifier> = cfg
+    let log = note::log_verifier(&cfg.key)?;
+    let witnesses: Vec<Cosigner> = cfg
         .witnesses
         .iter()
-        .map(|w| Verifier::parse(w).context("a witness key"))
+        .map(|w| Cosigner::parse(w).context("a witness key"))
         .collect::<Result<_>>()?;
-    if let Some(w) = witnesses.iter().find(|w| !w.is_witness()) {
-        bail!(
-            "{} isn't a witness key (`quorum log vkey --witness`)",
-            w.name
-        );
-    }
     let cp = src
         .get("checkpoint")?
         .context("the log serves no checkpoint")?;
-    let cp = String::from_utf8(cp).context("the checkpoint isn't text")?;
     let v = note::verify_checkpoint(&cp, &log, &witnesses, cfg.witness_threshold)?;
-    let leaves = split_leaves(&src.get("leaves")?.unwrap_or_default())?;
-    if leaves.len() as u64 != v.checkpoint.size {
-        bail!(
-            "the log serves {} leaf hashes; its checkpoint says {}",
-            leaves.len(),
-            v.checkpoint.size
-        );
-    }
-    if merkle::root(&leaves) != v.checkpoint.root {
-        bail!("the log's leaf hashes don't add up to its signed root");
-    }
+    let (size, root) = (v.checkpoint.size(), *v.checkpoint.hash());
+    let tiles = Tiles(&src);
+    // Every hash it returns is checked against the signed root.
+    let reader = TileHashReader::new(size, root, &tiles);
     if let Some(state) = state {
         if let Ok(old) = fs::read(state) {
             let old: Value = serde_json::from_slice(&old).context("the saved log state")?;
-            let size = old["size"].as_u64().unwrap_or(0);
-            let root = old["root"].as_str().unwrap_or("");
-            if v.checkpoint.size < size {
+            let old_size = old["size"].as_u64().unwrap_or(0);
+            let old_root = old["root"].as_str().unwrap_or("");
+            if size < old_size {
                 bail!(
-                    "FORK: the log shrank to {} entries; it had {size} when you last checked",
-                    v.checkpoint.size
+                    "FORK: the log shrank to {size} entries; it had {old_size} when you last checked"
                 );
             }
-            if hex::encode(merkle::root(&leaves[..size as usize])) != root {
-                bail!(
-                    "FORK: the log's first {size} entries aren't the ones you saw before: its history changed"
-                );
+            if old_size > 0 {
+                let old_root: Hash = hex::decode(old_root)
+                    .ok()
+                    .and_then(|r| r.try_into().ok())
+                    .context("the saved log state's root")?;
+                let consistent = if old_size == size {
+                    root.0 == old_root
+                } else {
+                    let proof = tlog_tiles::prove_tree(size, old_size, &reader)
+                        .context("reading the log's tiles")?;
+                    tlog_tiles::check_tree(&proof, size, root, old_size, TlogHash(old_root)).is_ok()
+                };
+                if !consistent {
+                    bail!(
+                        "FORK: the log's first {old_size} entries aren't the ones you saw before: its history changed"
+                    );
+                }
             }
         }
         if let Some(dir) = state.parent().filter(|d| !d.as_os_str().is_empty()) {
@@ -164,12 +233,17 @@ pub fn fetch(cfg: &LogConfig, state: Option<&Path>) -> Result<View> {
         let tmp = state.with_extension("tmp");
         fs::write(
             &tmp,
-            serde_json::to_vec(
-                &json!({"size": v.checkpoint.size, "root": hex::encode(v.checkpoint.root)}),
-            )?,
+            serde_json::to_vec(&json!({"size": size, "root": hex::encode(root.0)}))?,
         )?;
         fs::rename(&tmp, state)?;
     }
+    let indexes: Vec<u64> = (0..size).map(|i| stored_hash_index(0, i)).collect();
+    let leaves = reader
+        .read_hashes(&indexes)
+        .context("the log's leaf hashes don't add up to its signed root")?
+        .into_iter()
+        .map(|h| h.0)
+        .collect();
     Ok(View {
         checkpoint: v.checkpoint,
         leaves,
@@ -183,95 +257,38 @@ impl View {
     }
 }
 
-pub fn fetch_entry(cfg: &LogConfig, index: usize) -> Result<Vec<u8>> {
-    Source::parse(&cfg.url)
-        .get(&format!("entries/{index}.json"))?
-        .with_context(|| format!("the log serves no entry {index}"))
-}
-
-// ── the log operator ────────────────────────────────────────────────────────
-
-pub fn init(dir: &Path, origin: &str, key: &ed25519_dalek::SigningKey) -> Result<String> {
-    if dir.join("checkpoint").exists() {
-        bail!("{} already holds a log", dir.display());
-    }
-    fs::create_dir_all(dir.join("entries"))?;
-    fs::write(dir.join("leaves"), [])?;
-    let cp = Checkpoint {
-        origin: origin.into(),
-        size: 0,
-        root: merkle::root(&[]),
-    };
-    fs::write(dir.join("checkpoint"), note::sign_checkpoint(&cp, key)?)?;
-    note::log_vkey(origin, &key.verifying_key())
-}
-
-/// Appends entries and signs the new checkpoint (without cosignatures: those
-/// were for the old one). Entries already in the log are skipped.
-pub fn append(
-    dir: &Path,
-    key: &ed25519_dalek::SigningKey,
-    entries: &[Vec<u8>],
-) -> Result<(u64, usize)> {
-    let old =
-        fs::read_to_string(dir.join("checkpoint")).context("no log here (`quorum log init`)")?;
-    let origin = note::body_of(&old)?.origin;
-    let mut leaves = split_leaves(&fs::read(dir.join("leaves"))?)?;
-    let mut present: HashSet<Hash> = leaves.iter().copied().collect();
-    let mut added = 0;
-    for e in entries {
-        let h = merkle::leaf_hash(e);
-        if !present.insert(h) {
-            continue;
+/// Every entry, from the log's entry bundles (each entry a 2-byte length,
+/// then the data), checked against its leaf hash.
+pub fn entries(cfg: &LogConfig, view: &View) -> Result<Vec<Vec<u8>>> {
+    let src = Source::parse(&cfg.url);
+    let size = view.leaves.len() as u64;
+    let mut out: Vec<Vec<u8>> = Vec::with_capacity(view.leaves.len());
+    let mut n = 0;
+    while (out.len() as u64) < size {
+        let width = (size - n * 256).min(256) as u32;
+        let bundle = get_tile(&src, "entries", n, width)?;
+        let mut rest = bundle.as_slice();
+        for _ in 0..width {
+            let Some((len, tail)) = rest.split_first_chunk::<2>() else {
+                bail!("entry bundle {n} ends early");
+            };
+            let len = u16::from_be_bytes(*len) as usize;
+            if tail.len() < len {
+                bail!("entry bundle {n} ends early");
+            }
+            out.push(tail[..len].to_vec());
+            rest = &tail[len..];
         }
-        fs::write(
-            dir.join("entries").join(format!("{}.json", leaves.len())),
-            e,
-        )?;
-        leaves.push(h);
-        added += 1;
+        n += 1;
     }
-    fs::write(dir.join("leaves"), leaves.concat())?;
-    let cp = Checkpoint {
-        origin,
-        size: leaves.len() as u64,
-        root: merkle::root(&leaves),
-    };
-    fs::write(dir.join("checkpoint"), note::sign_checkpoint(&cp, key)?)?;
-    Ok((cp.size, added))
-}
-
-/// Adds witnesses' cosignature lines to the checkpoint.
-pub fn attach(dir: &Path, lines: &str) -> Result<()> {
-    let cp = fs::read_to_string(dir.join("checkpoint"))?;
-    fs::write(dir.join("checkpoint"), note::add_signatures(&cp, lines)?)?;
-    Ok(())
-}
-
-// ── witnesses ───────────────────────────────────────────────────────────────
-
-/// What a witness does: verify the log's checkpoint and that it extends the
-/// one this witness cosigned last (`state`), then cosign it.
-pub fn witness(
-    url: &str,
-    log_key: &str,
-    name: &str,
-    key: &ed25519_dalek::SigningKey,
-    state: &Path,
-    now: u64,
-) -> Result<(String, Checkpoint)> {
-    let cfg = LogConfig {
-        url: url.into(),
-        key: log_key.into(),
-        witnesses: vec![],
-        witness_threshold: 0,
-    };
-    let view = fetch(&cfg, Some(state))?;
-    let cp = Source::parse(url)
-        .get("checkpoint")?
-        .context("no checkpoint")?;
-    let line = note::cosign(&String::from_utf8(cp)?, name, key, now)?;
-    Ok((line, view.checkpoint))
+    for (i, (e, leaf)) in out.iter().zip(&view.leaves).enumerate() {
+        if &leaf_hash(e) != leaf {
+            bail!(
+                "entry {i} doesn't match its leaf hash: the log serves something else than it signed"
+            );
+        }
+    }
+    Ok(out)
 }
 
 // ── monitoring ──────────────────────────────────────────────────────────────

@@ -9,7 +9,6 @@ mod cjson;
 mod dsse;
 mod feed;
 mod keyring;
-mod merkle;
 mod note;
 mod pgp;
 mod source;
@@ -283,7 +282,8 @@ fn project_cmd(home: &Path, cmd: ProjectCmd) -> Result<()> {
                     let v = tlog::fetch(&cfg, None).context("checking the transparency log")?;
                     println!(
                         "Log {}: {} entries, signed and cosigned as required.",
-                        v.checkpoint.origin, v.checkpoint.size
+                        v.checkpoint.origin(),
+                        v.checkpoint.size()
                     );
                     Some(cfg)
                 }
@@ -702,7 +702,8 @@ fn check(
                 };
                 println!(
                     "  log     {}: {} entries{by}",
-                    v.checkpoint.origin, v.checkpoint.size
+                    v.checkpoint.origin(),
+                    v.checkpoint.size()
                 );
                 Some(v.contains())
             }
@@ -813,13 +814,13 @@ fn judge(
     name: &str,
     hash: &str,
     now: SystemTime,
-) -> (Verdict, Option<merkle::Hash>) {
+) -> (Verdict, Option<tlog::Hash>) {
     let mut leaf = None;
     let res = (|| -> Result<Verdict> {
         let Some(att) = p.file.feed.fetch(src, release, &r.name, name)? else {
             return Ok(Verdict::NoAttestation);
         };
-        leaf = Some(merkle::leaf_hash(&tlog::entry(
+        leaf = Some(tlog::leaf_hash(&tlog::entry(
             p.file.feed,
             &r.name,
             release,
@@ -1184,21 +1185,19 @@ fn tuf_cmd(cmd: TufCmd) -> Result<()> {
 
 #[derive(Subcommand)]
 enum LogCmd {
-    /// Start a log in a directory; prints its verifier key for projects to pin
-    Init {
-        dir: PathBuf,
-        /// The log's private key (Ed25519 PKCS#8, `quorum keygen`)
-        #[arg(long)]
-        key: PathBuf,
-        /// Its name, e.g. example.org/hello-log; checkpoints carry it
+    /// Make a log's key: writes the private key in Go's note format (Tessera's
+    /// LOG_PRIVATE_KEY) and prints the verifier key projects pin
+    Keygen {
+        /// The log's name, e.g. example.org/hello-log; checkpoints carry it
         #[arg(long)]
         origin: String,
-    },
-    /// Append a rebuilder's attestation and sign the new checkpoint
-    Add {
-        dir: PathBuf,
+        /// Where to write the private key
         #[arg(long)]
-        key: PathBuf,
+        out: PathBuf,
+    },
+    /// Write a rebuilder's attestation as a log entry, for the log to take in
+    /// (Tessera: posix-oneshot --entries)
+    Entry {
         #[arg(long)]
         rebuilder: String,
         #[arg(long)]
@@ -1208,40 +1207,9 @@ enum LogCmd {
         /// For guix.sigs: the SHA256SUMS file's .asc
         #[arg(long)]
         signature: Option<PathBuf>,
-    },
-    /// Print the verifier key for a private key: a log's, or with --witness a witness's
-    Vkey {
+        /// Where to write the entry
         #[arg(long)]
-        key: PathBuf,
-        #[arg(long)]
-        name: String,
-        #[arg(long)]
-        witness: bool,
-    },
-    /// Act as a witness: check the log only grew since last time, and cosign its checkpoint
-    Witness {
-        /// The log (https://… or a directory)
-        url: String,
-        /// The log's verifier key
-        #[arg(long)]
-        log_key: String,
-        /// Your witness name and private key
-        #[arg(long)]
-        name: String,
-        #[arg(long)]
-        key: PathBuf,
-        /// Where you keep the last checkpoint you cosigned (one file per log)
-        #[arg(long)]
-        state: PathBuf,
-        /// Write the cosignature line here [default: standard output]
-        #[arg(long)]
-        out: Option<PathBuf>,
-    },
-    /// Add witnesses' cosignature lines to the log's checkpoint
-    Attach {
-        dir: PathBuf,
-        #[arg(required = true)]
-        cosignatures: Vec<PathBuf>,
+        out: PathBuf,
     },
     /// Read every entry of a project's log and report conflicting hashes
     Monitor {
@@ -1250,29 +1218,24 @@ enum LogCmd {
     },
 }
 
-fn ed25519_key(path: &Path) -> Result<ed25519_dalek::SigningKey> {
-    use ed25519_dalek::pkcs8::DecodePrivateKey;
-    let pem =
-        std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
-    ed25519_dalek::SigningKey::from_pkcs8_pem(&pem)
-        .with_context(|| format!("{}: not an Ed25519 PKCS#8 private key", path.display()))
-}
-
 fn log_cmd(home: &Path, cmd: LogCmd) -> Result<bool> {
     match cmd {
-        LogCmd::Init { dir, key, origin } => {
-            let vkey = tlog::init(&dir, &origin, &ed25519_key(&key)?)?;
-            println!("Started {origin} in {}.", dir.display());
+        LogCmd::Keygen { origin, out } => {
+            if out.exists() {
+                bail!("{} exists; not overwriting a key", out.display());
+            }
+            let (skey, vkey) = note::generate_log_key(&origin)?;
+            write_private(&out, format!("{skey}\n").as_bytes())?;
+            println!("Private key: {} (keep it secret)", out.display());
             println!("Its verifier key, for `quorum project add … --log-key`:");
             println!("{vkey}");
         }
-        LogCmd::Add {
-            dir,
-            key,
+        LogCmd::Entry {
             rebuilder,
             release,
             attestation,
             signature,
+            out,
         } => {
             store::check_name("rebuilder name", &rebuilder)?;
             store::check_name("release", &release)?;
@@ -1290,62 +1253,12 @@ fn log_cmd(home: &Path, cmd: LogCmd) -> Result<bool> {
                 None => (FeedKind::InToto, Attestation::Dsse(data)),
             };
             let entry = tlog::entry(kind, &rebuilder, &release, &att)?;
-            let (size, added) = tlog::append(&dir, &ed25519_key(&key)?, &[entry])?;
+            std::fs::write(&out, &entry).with_context(|| format!("writing {}", out.display()))?;
             println!(
-                "{} The log has {size} entries; its checkpoint is new, so witnesses need to cosign it again.",
-                if added == 0 {
-                    "Already logged."
-                } else {
-                    "Logged."
-                }
+                "Wrote {} (leaf hash {}).",
+                out.display(),
+                hex::encode(tlog::leaf_hash(&entry))
             );
-        }
-        LogCmd::Vkey { key, name, witness } => {
-            let k = ed25519_key(&key)?.verifying_key();
-            let v = if witness {
-                note::witness_vkey(&name, &k)?
-            } else {
-                note::log_vkey(&name, &k)?
-            };
-            println!("{v}");
-        }
-        LogCmd::Witness {
-            url,
-            log_key,
-            name,
-            key,
-            state,
-            out,
-        } => {
-            let now = SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_secs())
-                .unwrap_or(0);
-            let (line, cp) =
-                tlog::witness(&url, &log_key, &name, &ed25519_key(&key)?, &state, now)?;
-            match out {
-                Some(o) => {
-                    std::fs::write(&o, &line)?;
-                    eprintln!(
-                        "Cosigned {} at size {}: {}",
-                        cp.origin,
-                        cp.size,
-                        o.display()
-                    );
-                }
-                None => print!("{line}"),
-            }
-        }
-        LogCmd::Attach { dir, cosignatures } => {
-            let mut lines = String::new();
-            for c in &cosignatures {
-                lines.push_str(
-                    &std::fs::read_to_string(c)
-                        .with_context(|| format!("reading {}", c.display()))?,
-                );
-            }
-            tlog::attach(&dir, &lines)?;
-            println!("Attached {} cosignature(s).", cosignatures.len());
         }
         LogCmd::Monitor { project } => return monitor(&open_project(home, project.as_deref())?),
     }
@@ -1363,19 +1276,14 @@ fn monitor(p: &Project) -> Result<bool> {
     let view = tlog::fetch(cfg, Some(&p.log_state_path()))?;
     println!(
         "{}: {} entries, checkpoint verified",
-        view.checkpoint.origin, view.checkpoint.size
+        view.checkpoint.origin(),
+        view.checkpoint.size()
     );
     let now = SystemTime::now();
     let mut claims: Vec<tlog::Claim> = Vec::new();
     let (mut unverified, mut mislabelled) = (0usize, Vec::new());
-    for (i, leaf) in view.leaves.iter().enumerate() {
-        let data = tlog::fetch_entry(cfg, i)?;
-        if &merkle::leaf_hash(&data) != leaf {
-            bail!(
-                "entry {i} doesn't match its leaf hash: the log serves something else than it signed"
-            );
-        }
-        let e = tlog::parse_entry(&data).with_context(|| format!("entry {i}"))?;
+    for (i, data) in tlog::entries(cfg, &view)?.iter().enumerate() {
+        let e = tlog::parse_entry(data).with_context(|| format!("entry {i}"))?;
         let Some(r) = p.rebuilder(&e.rebuilder) else {
             unverified += 1;
             continue;

@@ -197,31 +197,55 @@ With a transparency log, an attestation counts only if it's in an
 append-only log that everyone sees, so a second hash would be there for
 anyone to find.
 
-The log is static files (any web server or git repo):
+The log is a standard [C2SP tlog-tiles](https://c2sp.org/tlog-tiles) log:
+static files any web server or git repo can serve. quorum doesn't write
+it or witness it; off-the-shelf tools do, pinned in `flake.nix`
+(`nix develop` has them):
+
+- [Tessera](https://github.com/transparency-dev/tessera)'s `posix-oneshot`
+  writes the log and signs its checkpoints.
+- [litewitness](https://github.com/FiloSottile/torchwood/tree/main/cmd/litewitness)
+  witnesses it: Tessera sends each new checkpoint to the witnesses
+  ([C2SP tlog-witness](https://c2sp.org/tlog-witness)), each checks it
+  extends the last one it saw and cosigns, and the checkpoint is
+  published only once enough have.
 
 ```
 checkpoint            signed note (C2SP tlog-checkpoint), plus witness cosignatures (C2SP tlog-cosignature)
-leaves                leaf hashes, 32 bytes each (RFC 6962 tree)
-entries/<n>.json      the attestations
+tile/<level>/<n>      the Merkle tree's hashes (RFC 6962), 256 a tile
+tile/entries/<n>      the entries, each one attestation as canonical JSON
 ```
 
-The log operator:
+The log operator, once:
 
 ```
-quorum log init log --key keys/log.pem --origin example.org/hello-log   # prints the log's verifier key
-quorum log add log --key keys/log.pem --rebuilder alice --release 1.0 feed/1.0/alice/attestation.dsse.json
+quorum log keygen --origin example.org/hello-log --out log.key   # prints the log's verifier key
+```
+
+(`log.key` is in Go's note format, which Tessera reads.) Each witness,
+once, adds the log to its database (`witnessctl add-log -origin
+example.org/hello-log` and `witnessctl add-key -key <log vkey>`) and tells
+the operator its own verifier key, which litewitness prints on start.
+
+For each attestation, the operator writes an entry, then has Tessera log
+the batch, with the witnesses in a
+[policy file](https://git.glasklar.is/sigsum/core/sigsum-go/-/blob/main/doc/policy.md):
+
+```
+quorum log entry --rebuilder alice --release 1.0 feed/1.0/alice/attestation.dsse.json --out new/alice
 # guix.sigs: … all.SHA256SUMS --signature all.SHA256SUMS.asc
+posix-oneshot --storage_dir log --private_key log.key --entries 'new/*' --witness_policy_file policy
 ```
 
-Independent witnesses check that the log only grew since they last looked,
-and cosign. The operator attaches their lines:
+```
+# policy
+witness w1 <w1 vkey> https://w1.example/
+witness w2 <w2 vkey> https://w2.example/
+group both all w1 w2
+quorum both
+```
 
-```
-quorum log vkey --key keys/w1.pem --name w1.example --witness            # once: the witness's verifier key
-quorum log witness https://example.org/log --log-key <log vkey> --name w1.example \
-    --key keys/w1.pem --state w1-state.json --out w1.cosig
-quorum log attach log w1.cosig w2.cosig
-```
+Serve the log directory, except `.state/` (Tessera's own).
 
 Users add the log to the project:
 
@@ -231,8 +255,9 @@ quorum project add hello … --log https://example.org/log --log-key <log vkey> 
 ```
 
 `quorum check` then verifies the checkpoint (the log's signature and the
-witness threshold), that the leaves add up to its root, and that the log
-extends the one it saw last time (else `FORK`). A rebuilder's `OK` counts
+witness threshold), that the log extends the one it saw last time (a
+consistency proof, else `FORK`), and reads every leaf hash, each checked
+against the signed root. A rebuilder's `OK` counts
 only if their exact attestation is in the log (else `NOT LOGGED`). A
 `MISMATCH` fails the check either way.
 
@@ -241,11 +266,13 @@ rebuilders, and reports `EQUIVOCATION` (a rebuilder signed two hashes for one
 file), `DISAGREEMENT` (rebuilders differ about a file) and `MISLABELLED`
 (an attestation logged under another release).
 
-Checked against Go's reference code (`golang.org/x/mod/sumdb/note` and
-`sumdb/tlog`): it accepts quorum's verifier keys and checkpoint signatures,
-and computes the same tree root. Cosignatures follow C2SP tlog-cosignature
-but haven't been checked against another implementation. v0 downloads all
-leaf hashes (fine for some 100,000 entries); C2SP tiles would scale further.
+Notes, checkpoints, tiles and proofs are Cloudflare's
+[`signed_note` and `tlog_tiles`](https://github.com/cloudflare/azul) crates;
+quorum adds cosignature/v1 witness keys, which they don't publish yet. The
+tests (`tests/tlog.rs`) run against the real Tessera and two real
+litewitnesses. Clients still read every leaf hash, so a check costs 32
+bytes an entry (3 MB at 100,000); inclusion proofs would need the entry's
+index.
 
 ## Reproducible: rebuild quorum.exe yourself
 

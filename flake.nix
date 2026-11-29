@@ -21,8 +21,64 @@
       systems = [ "x86_64-linux" "aarch64-linux" ];
       forAll = f: nixpkgs.lib.genAttrs systems (system:
         f nixpkgs.legacyPackages.${system} fenix.packages.${system});
+      everywhere = nixpkgs.lib.genAttrs (systems ++ [ "aarch64-darwin" "x86_64-darwin" ]);
+
+      # The transparency log's other parts are off the shelf: Tessera writes
+      # the log, litewitness cosigns it. Pinned here for the tests and for
+      # whoever runs a log or a witness.
+      tools = pkgs: {
+        posix-oneshot = pkgs.buildGoModule {
+          pname = "tessera-posix-oneshot";
+          version = "1.0.4";
+          src = pkgs.fetchFromGitHub {
+            owner = "transparency-dev";
+            repo = "tessera";
+            rev = "v1.0.4";
+            hash = "sha256-y+uhfhKOk90taHO8Og+XFyZtcLNhS0GwCTqliWfrRao=";
+          };
+          vendorHash = "sha256-QSSablNUOxDpiNZSsMyOXWT09UDABkr64A41Ogp0poc=";
+          subPackages = [ "cmd/examples/posix-oneshot" ];
+        };
+        litewitness = pkgs.buildGoModule {
+          pname = "litewitness";
+          version = "0.10.0";
+          src = pkgs.fetchFromGitHub {
+            owner = "FiloSottile";
+            repo = "torchwood";
+            rev = "v0.10.0";
+            hash = "sha256-eSDbIOzWKRlmGXj+/LlaT22HDC77Uyz96fTTR9vWbWk=";
+          };
+          vendorHash = "sha256-S1/PInF5TvvuY/lcn5DPQS5NJJaiH3y1gXZZzJzWvtU=";
+          subPackages = [ "cmd/litewitness" "cmd/witnessctl" ];
+          # Its tests want an ssh-agent and short socket paths; ours run it instead.
+          doCheck = false;
+        };
+      };
     in
     {
+      devShells = everywhere (system:
+        let pkgs = nixpkgs.legacyPackages.${system}; in {
+          default = pkgs.mkShell {
+            packages = builtins.attrValues (tools pkgs) ++ [ pkgs.openssh ];
+          };
+        });
+
+      # cargo test, the transparency log tests against the real Tessera and litewitness.
+      checks = everywhere (system:
+        let pkgs = nixpkgs.legacyPackages.${system}; in {
+          tests = pkgs.rustPlatform.buildRustPackage {
+            pname = "quorum-tests";
+            version = (builtins.fromTOML (builtins.readFile ./Cargo.toml)).package.version;
+            src = pkgs.lib.fileset.toSource {
+              root = ./.;
+              fileset = pkgs.lib.fileset.unions [ ./Cargo.toml ./Cargo.lock ./src ./tests ];
+            };
+            cargoLock.lockFile = ./Cargo.lock;
+            nativeCheckInputs = builtins.attrValues (tools pkgs) ++ [ pkgs.openssh ];
+            buildType = "debug";
+          };
+        });
+
       packages = forAll (pkgs: fx:
         let
           target = "x86_64-pc-windows-gnu";
@@ -76,6 +132,6 @@
             dontFixup = true;
           };
           default = windows;
-        });
+        } // tools pkgs);
     };
 }
