@@ -8,13 +8,14 @@
 //! role's threshold, and checks lengths and hashes along the way. So a
 //! correctly attested but older release can't be passed off as current.
 //!
-//! Layout (consistent snapshots supported when reading, not written):
-//!   <N>.root.json  timestamp.json  snapshot.json  targets.json  targets/release.json
+//! Layout, as tuftool, python-tuf and tuf-on-ci write it: `metadata/`
+//! (`<N>.root.json`, `timestamp.json`, snapshot and targets; consistent
+//! snapshots or not) and `targets/`.
 //!
 //! Keys: `ed25519` (hex public key) and `ecdsa`/`ecdsa-sha2-nistp256` (PEM),
 //! signatures in hex, as securesystemslib writes them.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::HashSet;
 use std::fs;
 use std::path::Path;
 use std::time::SystemTime;
@@ -29,10 +30,19 @@ use crate::keyring::PubKey;
 use crate::source::Source;
 use crate::time;
 
-pub const SPEC_VERSION: &str = "1.0.31";
 /// Root versions to walk at most in one update.
 const MAX_ROOT_ROTATIONS: u64 = 1024;
 pub const RELEASE_TARGET: &str = "release.json";
+
+/// A repository's metadata directory.
+pub fn metadata(url: &str) -> Source {
+    Source::parse(&format!("{}/metadata", url.trim_end_matches('/')))
+}
+
+/// A repository's targets directory.
+pub fn targets(url: &str) -> Source {
+    Source::parse(&format!("{}/targets", url.trim_end_matches('/')))
+}
 
 // ── metadata and signatures ─────────────────────────────────────────────────
 
@@ -244,7 +254,7 @@ pub fn pin_root(dir: &Path, data: &[u8]) -> Result<u64> {
 }
 
 /// Updates the trusted metadata in `dir` from `src`, and returns the latest release.
-pub fn update(dir: &Path, src: &Source, now: SystemTime) -> Result<Fresh> {
+pub fn update(dir: &Path, src: &Source, targets_src: &Source, now: SystemTime) -> Result<Fresh> {
     // 5.2, 5.3: the root chain.
     let mut root = read_local(dir, "root.json", "root")?.context("no pinned TUF root")?;
     let first_version = root.version()?;
@@ -376,12 +386,12 @@ pub fn update(dir: &Path, src: &Source, now: SystemTime) -> Result<Fresh> {
         bail!("the project's targets don't list {RELEASE_TARGET}");
     }
     let path = match info["hashes"]["sha256"].as_str() {
-        Some(h) if consistent => format!("targets/{h}.{RELEASE_TARGET}"),
-        _ => format!("targets/{RELEASE_TARGET}"),
+        Some(h) if consistent => format!("{h}.{RELEASE_TARGET}"),
+        _ => RELEASE_TARGET.to_string(),
     };
-    let data = src
+    let data = targets_src
         .get(&path)?
-        .with_context(|| format!("the project serves no {path}"))?;
+        .with_context(|| format!("the project serves no {path} in {}", targets_src.describe()))?;
     check_hashes(&data, &info, RELEASE_TARGET)?;
     let release: Value = serde_json::from_slice(&data).context("release.json isn't JSON")?;
     let latest = release["release"]
@@ -396,6 +406,12 @@ pub fn update(dir: &Path, src: &Source, now: SystemTime) -> Result<Fresh> {
 }
 
 // ── the producer ────────────────────────────────────────────────────────────
+//
+// Repositories are made, released to and rotated with tuftool (awslabs/tough).
+// Only the regular refresh is here: tuftool re-signs every role at once, so
+// with it the targets key, which decides what's the latest, would have to be
+// online. This re-signs the timestamp (and the snapshot, given its key) and
+// carries everything else over.
 
 pub struct SignKey {
     sk: ed25519_dalek::SigningKey,
@@ -410,220 +426,54 @@ impl SignKey {
         Ok(SignKey { sk })
     }
 
-    fn public(&self) -> Value {
-        key_json(&self.sk.verifying_key())
+    /// This key's ID in `role` of `root`; an error if the role doesn't have it.
+    fn keyid_in(&self, root: &Value, role: &str) -> Result<String> {
+        let public = hex::encode(self.sk.verifying_key().as_bytes());
+        root["roles"][role]["keyids"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .find(|id| {
+                let k = &root["keys"][*id];
+                k["keytype"] == "ed25519" && k["keyval"]["public"].as_str() == Some(&public)
+            })
+            .map(String::from)
+            .with_context(|| format!("that key isn't one of the root's {role} keys"))
     }
-
-    fn keyid(&self) -> Result<String> {
-        keyid(&self.public())
-    }
 }
 
-fn key_json(k: &ed25519_dalek::VerifyingKey) -> Value {
-    json!({"keytype": "ed25519", "scheme": "ed25519", "keyval": {"public": hex::encode(k.as_bytes())}})
-}
-
-/// securesystemslib's key ID: SHA-256 of the key's canonical JSON.
-fn keyid(key: &Value) -> Result<String> {
-    Ok(hex::encode(Sha256::digest(cjson::encode(key)?)))
-}
-
-/// An Ed25519 public key from a PEM file: SPKI, or a private key's public half.
-pub fn load_public(path: &Path) -> Result<Value> {
-    let pem = fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
-    if let Ok(k) = ed25519_dalek::VerifyingKey::from_public_key_pem(&pem) {
-        return Ok(key_json(&k));
-    }
-    Ok(SignKey::load(path)?.public())
-}
-
-fn sign(signed: Value, keys: &[&SignKey]) -> Result<Vec<u8>> {
+fn sign(signed: Value, key: &SignKey, keyid: &str) -> Result<Vec<u8>> {
     use ed25519_dalek::Signer;
     let msg = cjson::encode(&signed)?;
-    let mut sigs = Vec::new();
-    for k in keys {
-        sigs.push(json!({"keyid": k.keyid()?, "sig": hex::encode(k.sk.sign(&msg).to_bytes())}));
-    }
-    let mut out = serde_json::to_vec_pretty(&json!({"signed": signed, "signatures": sigs}))?;
+    let sig = json!({"keyid": keyid, "sig": hex::encode(key.sk.sign(&msg).to_bytes())});
+    let mut out = serde_json::to_vec_pretty(&json!({"signed": signed, "signatures": [sig]}))?;
     out.push(b'\n');
     Ok(out)
 }
 
-fn expiry(now: SystemTime, d: std::time::Duration) -> String {
-    time::format(now + d)
+fn read_json(dir: &Path, name: &str) -> Result<Value> {
+    let data = fs::read(dir.join(name)).with_context(|| format!("reading {name}"))?;
+    serde_json::from_slice(&data).with_context(|| format!("{name} isn't JSON"))
 }
 
-fn role(keys: &[Value], threshold: u64) -> Result<Value> {
-    Ok(
-        json!({"keyids": keys.iter().map(keyid).collect::<Result<Vec<_>>>()?, "threshold": threshold}),
-    )
-}
-
-pub struct RootSpec<'a> {
-    pub root_keys: &'a [SignKey],
-    pub root_threshold: u64,
-    pub targets: Vec<Value>,
-    pub snapshot: Vec<Value>,
-    pub timestamp: Vec<Value>,
-    pub expires: std::time::Duration,
-}
-
-fn root_signed(version: u64, spec: &RootSpec, now: SystemTime) -> Result<Value> {
-    let mut keys = BTreeMap::new();
-    let root_pub: Vec<Value> = spec.root_keys.iter().map(SignKey::public).collect();
-    for k in root_pub
-        .iter()
-        .chain(&spec.targets)
-        .chain(&spec.snapshot)
-        .chain(&spec.timestamp)
-    {
-        keys.insert(keyid(k)?, k.clone());
-    }
-    Ok(json!({
-        "_type": "root",
-        "spec_version": SPEC_VERSION,
-        "version": version,
-        "expires": expiry(now, spec.expires),
-        "consistent_snapshot": false,
-        "keys": keys,
-        "roles": {
-            "root": role(&root_pub, spec.root_threshold)?,
-            "targets": role(&spec.targets, 1)?,
-            "snapshot": role(&spec.snapshot, 1)?,
-            "timestamp": role(&spec.timestamp, 1)?,
-        },
-    }))
-}
-
-/// A new repository: 1.root.json (and root.json). Returns the root file.
-pub fn init(dir: &Path, spec: &RootSpec, now: SystemTime) -> Result<Vec<u8>> {
-    if dir.join("1.root.json").exists() {
-        bail!("{} already holds a TUF repository", dir.display());
-    }
-    if (spec.root_keys.len() as u64) < spec.root_threshold {
-        bail!(
-            "root threshold {} but {} root key(s)",
-            spec.root_threshold,
-            spec.root_keys.len()
-        );
-    }
-    fs::create_dir_all(dir.join("targets"))?;
-    let refs: Vec<&SignKey> = spec.root_keys.iter().collect();
-    let data = sign(root_signed(1, spec, now)?, &refs)?;
-    fs::write(dir.join("1.root.json"), &data)?;
-    fs::write(dir.join("root.json"), &data)?;
-    Ok(data)
-}
-
-fn current_version(dir: &Path, name: &str) -> Result<u64> {
-    match fs::read(dir.join(name)) {
-        Ok(b) => Ok(serde_json::from_slice::<Value>(&b)?["signed"]["version"]
-            .as_u64()
-            .unwrap_or(0)),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(0),
-        Err(e) => Err(e.into()),
-    }
+/// A new version of `signed`, expiring `exp` from now.
+fn next(signed: &Value, exp: std::time::Duration, now: SystemTime) -> Result<(u64, Value)> {
+    let v = signed["version"].as_u64().context("no version")? + 1;
+    let mut s = signed.clone();
+    s["version"] = v.into();
+    s["expires"] = time::format(now + exp).into();
+    Ok((v, s))
 }
 
 pub struct Expiries {
-    pub targets: std::time::Duration,
     pub snapshot: std::time::Duration,
     pub timestamp: std::time::Duration,
 }
 
-/// Publishes `release` as the latest: targets/release.json, then new targets,
-/// snapshot and timestamp.
-pub fn release(
-    dir: &Path,
-    release: &str,
-    keys: [&SignKey; 3],
-    exp: &Expiries,
-    now: SystemTime,
-) -> Result<()> {
-    let [tk, sk, tsk] = keys;
-    if !dir.join("1.root.json").exists() {
-        bail!(
-            "{} isn't a TUF repository (`quorum tuf init`)",
-            dir.display()
-        );
-    }
-    let body = serde_json::to_vec(&json!({"release": release}))?;
-    fs::create_dir_all(dir.join("targets"))?;
-    fs::write(dir.join("targets").join(RELEASE_TARGET), &body)?;
-    let tv = current_version(dir, "targets.json")? + 1;
-    let targets = sign(
-        json!({
-            "_type": "targets",
-            "spec_version": SPEC_VERSION,
-            "version": tv,
-            "expires": expiry(now, exp.targets),
-            "targets": {RELEASE_TARGET: {
-                "length": body.len(),
-                "hashes": {"sha256": hex::encode(Sha256::digest(&body))},
-                "custom": {"release": release},
-            }},
-        }),
-        &[tk],
-    )?;
-    fs::write(dir.join("targets.json"), &targets)?;
-    write_snapshot(dir, tv, sk, exp.snapshot, now)?;
-    write_timestamp(dir, tsk, exp.timestamp, now)
-}
-
-fn write_snapshot(
-    dir: &Path,
-    targets_version: u64,
-    key: &SignKey,
-    exp: std::time::Duration,
-    now: SystemTime,
-) -> Result<()> {
-    let sv = current_version(dir, "snapshot.json")? + 1;
-    let snap = sign(
-        json!({
-            "_type": "snapshot",
-            "spec_version": SPEC_VERSION,
-            "version": sv,
-            "expires": expiry(now, exp),
-            "meta": {"targets.json": {"version": targets_version}},
-        }),
-        &[key],
-    )?;
-    fs::write(dir.join("snapshot.json"), snap)?;
-    Ok(())
-}
-
-fn write_timestamp(
-    dir: &Path,
-    key: &SignKey,
-    exp: std::time::Duration,
-    now: SystemTime,
-) -> Result<()> {
-    let snap = fs::read(dir.join("snapshot.json"))
-        .context("no snapshot.json yet (`quorum tuf release`)")?;
-    let sv = serde_json::from_slice::<Value>(&snap)?["signed"]["version"]
-        .as_u64()
-        .unwrap_or(0);
-    let tv = current_version(dir, "timestamp.json")? + 1;
-    let ts = sign(
-        json!({
-            "_type": "timestamp",
-            "spec_version": SPEC_VERSION,
-            "version": tv,
-            "expires": expiry(now, exp),
-            "meta": {"snapshot.json": {
-                "version": sv,
-                "length": snap.len(),
-                "hashes": {"sha256": hex::encode(Sha256::digest(&snap))},
-            }},
-        }),
-        &[key],
-    )?;
-    fs::write(dir.join("timestamp.json"), ts)?;
-    Ok(())
-}
-
-/// Re-signs the timestamp (and the snapshot, given its key) with new expiry
-/// dates: what a project does regularly, so clients can tell fresh from stale.
+/// Re-signs the timestamp, and with `snapshot_key` the snapshot first, with
+/// new expiry dates, in a repository's metadata directory: what a project
+/// does daily, so clients can tell fresh from stale.
 pub fn refresh(
     dir: &Path,
     snapshot_key: Option<&SignKey>,
@@ -631,45 +481,43 @@ pub fn refresh(
     exp: &Expiries,
     now: SystemTime,
 ) -> Result<()> {
-    if let Some(sk) = snapshot_key {
-        let tv = current_version(dir, "targets.json")?;
-        if tv == 0 {
-            bail!("no targets.json yet (`quorum tuf release`)");
-        }
-        write_snapshot(dir, tv, sk, exp.snapshot, now)?;
-    }
-    write_timestamp(dir, timestamp_key, exp.timestamp, now)
-}
-
-/// A new root version: signed by the current root keys (old_keys, at least
-/// its threshold) and by the new root keys.
-pub fn rotate_root(
-    dir: &Path,
-    old_keys: &[SignKey],
-    spec: &RootSpec,
-    now: SystemTime,
-) -> Result<u64> {
-    let v = (1..)
+    let rv = (1..)
         .take_while(|n| dir.join(format!("{n}.root.json")).exists())
         .last()
-        .context("no N.root.json files here")?;
-    let next = v + 1;
-    let mut signers: Vec<&SignKey> = old_keys.iter().collect();
-    for k in spec.root_keys {
-        if !signers.iter().any(|s| s.keyid().ok() == k.keyid().ok()) {
-            signers.push(k);
+        .with_context(|| format!("no N.root.json in {}", dir.display()))?;
+    let root = read_json(dir, &format!("{rv}.root.json"))?["signed"].clone();
+    let consistent = root["consistent_snapshot"].as_bool().unwrap_or(false);
+    let snap_name = |v: u64| {
+        if consistent {
+            format!("{v}.snapshot.json")
+        } else {
+            "snapshot.json".to_string()
         }
+    };
+    let ts = read_json(dir, "timestamp.json")?["signed"].clone();
+    let mut sv = ts["meta"]["snapshot.json"]["version"]
+        .as_u64()
+        .context("timestamp.json names no snapshot version")?;
+    if let Some(key) = snapshot_key {
+        let id = key.keyid_in(&root, "snapshot")?;
+        let old = read_json(dir, &snap_name(sv))?["signed"].clone();
+        let (v, signed) = next(&old, exp.snapshot, now)?;
+        fs::write(dir.join(snap_name(v)), sign(signed, key, &id)?)?;
+        sv = v;
     }
-    let data = sign(root_signed(next, spec, now)?, &signers)?;
-    // Check it the way clients will before publishing it.
-    let old = parse(&fs::read(dir.join(format!("{v}.root.json")))?, "root")?;
-    let new = parse(&data, "root")?;
-    verify_role(&new, &old.signed, "root")
-        .context("not signed by enough of the current root keys")?;
-    verify_role(&new, &new.signed, "root").context("not signed by enough of the new root keys")?;
-    fs::write(dir.join(format!("{next}.root.json")), &data)?;
-    fs::write(dir.join("root.json"), &data)?;
-    Ok(next)
+    let snap = fs::read(dir.join(snap_name(sv)))?;
+    let id = timestamp_key.keyid_in(&root, "timestamp")?;
+    let (_, mut signed) = next(&ts, exp.timestamp, now)?;
+    signed["meta"] = json!({"snapshot.json": {
+        "version": sv,
+        "length": snap.len(),
+        "hashes": {"sha256": hex::encode(Sha256::digest(&snap))},
+    }});
+    fs::write(
+        dir.join("timestamp.json"),
+        sign(signed, timestamp_key, &id)?,
+    )?;
+    Ok(())
 }
 
 /// The key types and roles of a root, for showing before pinning.
@@ -692,27 +540,4 @@ pub fn describe_root(data: &[u8]) -> Result<String> {
         n("snapshot"),
         n("timestamp")
     ))
-}
-
-/// The keys a role has in the newest root here.
-pub fn current_role_keys(dir: &Path, role: &str) -> Result<Vec<Value>> {
-    let v = (1..)
-        .take_while(|n| dir.join(format!("{n}.root.json")).exists())
-        .last()
-        .context("no N.root.json files here")?;
-    let root = parse(&fs::read(dir.join(format!("{v}.root.json")))?, "root")?;
-    root.signed["roles"][role]["keyids"]
-        .as_array()
-        .context("no such role")?
-        .iter()
-        .map(|id| {
-            let id = id.as_str().unwrap_or("");
-            let k = root.signed["keys"][id].clone();
-            if k.is_null() {
-                bail!("root lists key {id} without the key")
-            } else {
-                Ok(k)
-            }
-        })
-        .collect()
 }

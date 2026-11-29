@@ -148,26 +148,42 @@ target, `release.json`, says which release is the latest. Its timestamp is
 signed again daily, so a server that stops updating, or replays old data,
 gets noticed.
 
-The project, once:
+The repository is made with [tuftool](https://github.com/awslabs/tough/tree/develop/tuftool)
+(awslabs' tough, which Bottlerocket's updates use), pinned in `flake.nix`.
+tuftool takes Ed25519 keys as DER: `grep -v -- ----- k.pem | base64 -d > k.der`.
+
+The project, once (keep the root key offline):
 
 ```
-quorum keygen keys/root        # keep offline
-quorum keygen keys/targets; quorum keygen keys/snapshot; quorum keygen keys/timestamp
-quorum tuf init tuf --root-key keys/root.pem --targets-key keys/targets.pub.pem \
-    --snapshot-key keys/snapshot.pub.pem --timestamp-key keys/timestamp.pub.pem
-# prints: Users pin it with: --tuf-root-sha256 <hex>. Publish that on your website too.
+for r in root targets snapshot timestamp; do quorum keygen keys/$r; done   # then the .der files
+tuftool root init root.json && tuftool root expire root.json 'in 52 weeks'
+for r in root targets snapshot timestamp; do
+  tuftool root set-threshold root.json $r 1
+  tuftool root add-key root.json -k keys/$r.der --role $r
+done
+tuftool root sign root.json -k keys/root.der
+echo '{"release":"1.0"}' > in/release.json
+tuftool create --root root.json -k keys/targets.der -k keys/snapshot.der -k keys/timestamp.der \
+    --add-targets in --outdir tuf --targets-version 1 --snapshot-version 1 --timestamp-version 1 \
+    --targets-expires 'in 12 weeks' --snapshot-expires 'in 2 weeks' --timestamp-expires 'in 1 day'
+sha256sum tuf/metadata/1.root.json    # users pin this; publish it on your website too
 ```
 
-For each release, and daily (cron, CI):
+For each release, `tuftool update` with the new `release.json`, the same
+keys and each version one higher (plus `--metadata-url`). Root rotations:
+`tuftool root bump-version`, `add-key`/`remove-key`, `sign` with the new
+root key and `--cross-sign` with the old, then `tuftool transfer-metadata`.
+
+Daily (cron, CI), the timestamp is signed again. tuftool re-signs every role
+at once, which would put the targets key (it decides what's the latest) on
+the machine running the job; `quorum tuf refresh` re-signs only the timestamp
+(and with `--snapshot-key`, the snapshot):
 
 ```
-quorum tuf release tuf --release 2.0 --targets-key keys/targets.pem \
-    --snapshot-key keys/snapshot.pem --timestamp-key keys/timestamp.pem
-quorum tuf refresh tuf --timestamp-key keys/timestamp.pem      # daily; add --snapshot-key weekly
+quorum tuf refresh tuf/metadata --timestamp-key keys/timestamp.pem      # daily; add --snapshot-key keys/snapshot.pem weekly
 ```
 
-Publish the `tuf/` folder (`1.root.json`, `timestamp.json`, `snapshot.json`,
-`targets.json`, `targets/release.json`). Users add it to the project:
+Publish the `tuf/` folder (`metadata/`, `targets/`). Users add it to the project:
 
 ```
 quorum project add hello --feed in-toto --source https://example.org/feed \
@@ -176,7 +192,7 @@ quorum project add hello --feed in-toto --source https://example.org/feed \
 
 From then on, `quorum check` first updates the TUF metadata, following the
 specification's client workflow: it follows root key rotations
-(`quorum tuf rotate-root`), checks every role's signature threshold, lengths
+(tuftool's), checks every role's signature threshold, lengths
 and hashes, and refuses:
 
 - `OUTDATED`: the file is from a release that isn't the latest
@@ -185,10 +201,10 @@ and hashes, and refuses:
 - `ROLLBACK`: versions lower than ones it has seen;
 - signatures from keys the role doesn't have, and roots the trusted root didn't sign.
 
-Supported: Ed25519 and ECDSA P-256 keys, consistent snapshots (when reading),
-top-level targets only (no delegations). Written by `quorum tuf`: Ed25519,
-no consistent snapshots. Reading repositories made by python-tuf or tuf-on-ci
-should work but hasn't been tested.
+Supported: Ed25519 and ECDSA P-256 keys, consistent snapshots or not,
+top-level targets only (no delegations). The tests (`tests/tuf.rs`) make
+the repository with the real tuftool, rotation included. python-tuf and
+tuf-on-ci write the same layout but haven't been tried.
 
 ## Transparency: the same story for everyone
 

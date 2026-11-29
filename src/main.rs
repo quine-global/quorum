@@ -122,7 +122,7 @@ enum ProjectCmd {
         /// Infer the release from file names starting with this
         #[arg(long)]
         release_prefix: Option<String>,
-        /// The project's TUF repository (https://… or a directory), for freshness
+        /// The project's TUF repository (https://… or a directory, holding metadata/ and targets/), for freshness
         #[arg(long)]
         tuf: Option<String>,
         /// The SHA-256 of its 1.root.json, from a source other than the repository
@@ -313,7 +313,7 @@ fn project_cmd(home: &Path, cmd: ProjectCmd) -> Result<()> {
             // Fetch and check the TUF root before creating anything.
             let root = match &tuf {
                 Some(url) => {
-                    let src = Source::parse(url);
+                    let src = tuf::metadata(url);
                     let data = src
                         .get("1.root.json")?
                         .with_context(|| format!("no 1.root.json in {}", src.describe()))?;
@@ -632,7 +632,12 @@ fn check(
         src.describe()
     );
     if let Some(url) = &p.file.tuf {
-        match tuf::update(&p.tuf_dir(), &Source::parse(url), SystemTime::now()) {
+        match tuf::update(
+            &p.tuf_dir(),
+            &tuf::metadata(url),
+            &tuf::targets(url),
+            SystemTime::now(),
+        ) {
             Ok(f) => {
                 println!(
                     "  latest  {} (TUF root v{}, timestamp valid until {})",
@@ -977,44 +982,10 @@ pub fn date(t: SystemTime) -> String {
 
 #[derive(Subcommand)]
 enum TufCmd {
-    /// Start a TUF repository: writes 1.root.json and prints the SHA-256 users pin
-    Init {
-        dir: PathBuf,
-        /// Root private key(s) (Ed25519 PKCS#8, `quorum keygen`); keep them offline
-        #[arg(long = "root-key", required = true)]
-        root_keys: Vec<PathBuf>,
-        #[arg(long, default_value_t = 1)]
-        root_threshold: u64,
-        /// Public (or private) key for each online role
-        #[arg(long = "targets-key", required = true)]
-        targets: Vec<PathBuf>,
-        #[arg(long = "snapshot-key", required = true)]
-        snapshot: Vec<PathBuf>,
-        #[arg(long = "timestamp-key", required = true)]
-        timestamp: Vec<PathBuf>,
-        #[arg(long, default_value = "365d")]
-        root_expires: String,
-    },
-    /// Publish a release as the latest
-    Release {
-        dir: PathBuf,
-        #[arg(long)]
-        release: String,
-        #[arg(long)]
-        targets_key: PathBuf,
-        #[arg(long)]
-        snapshot_key: PathBuf,
-        #[arg(long)]
-        timestamp_key: PathBuf,
-        #[arg(long, default_value = "90d")]
-        targets_expires: String,
-        #[arg(long, default_value = "7d")]
-        snapshot_expires: String,
-        #[arg(long, default_value = "1d")]
-        timestamp_expires: String,
-    },
-    /// Re-sign the timestamp (and the snapshot, with its key) with new expiry dates; run it regularly
+    /// Re-sign the timestamp (and the snapshot, with its key) of a tuftool-made
+    /// repository with new expiry dates; run it daily
     Refresh {
+        /// The repository's metadata directory
         dir: PathBuf,
         #[arg(long)]
         snapshot_key: Option<PathBuf>,
@@ -1025,159 +996,31 @@ enum TufCmd {
         #[arg(long, default_value = "1d")]
         timestamp_expires: String,
     },
-    /// A new root version: new root keys, and optionally new keys for the other roles
-    RotateRoot {
-        dir: PathBuf,
-        /// The current root private keys (at least its threshold)
-        #[arg(long = "old-root-key", required = true)]
-        old_root_keys: Vec<PathBuf>,
-        /// The new root private keys (may repeat old ones)
-        #[arg(long = "root-key", required = true)]
-        root_keys: Vec<PathBuf>,
-        #[arg(long, default_value_t = 1)]
-        root_threshold: u64,
-        /// New keys for a role [default: keep the current ones]
-        #[arg(long = "targets-key")]
-        targets: Vec<PathBuf>,
-        #[arg(long = "snapshot-key")]
-        snapshot: Vec<PathBuf>,
-        #[arg(long = "timestamp-key")]
-        timestamp: Vec<PathBuf>,
-        #[arg(long, default_value = "365d")]
-        root_expires: String,
-    },
-}
-
-fn publics(paths: &[PathBuf]) -> Result<Vec<serde_json::Value>> {
-    paths.iter().map(|p| tuf::load_public(p)).collect()
-}
-
-fn signers(paths: &[PathBuf]) -> Result<Vec<tuf::SignKey>> {
-    paths.iter().map(|p| tuf::SignKey::load(p)).collect()
 }
 
 fn tuf_cmd(cmd: TufCmd) -> Result<()> {
-    let now = SystemTime::now();
-    let d = |s: &str| time::parse_duration(s);
-    match cmd {
-        TufCmd::Init {
-            dir,
-            root_keys,
-            root_threshold,
-            targets,
-            snapshot,
-            timestamp,
-            root_expires,
-        } => {
-            let root_keys = signers(&root_keys)?;
-            let spec = tuf::RootSpec {
-                root_keys: &root_keys,
-                root_threshold,
-                targets: publics(&targets)?,
-                snapshot: publics(&snapshot)?,
-                timestamp: publics(&timestamp)?,
-                expires: d(&root_expires)?,
-            };
-            let data = tuf::init(&dir, &spec, now)?;
-            println!("Wrote {}", dir.join("1.root.json").display());
-            println!(
-                "Users pin it with: --tuf-root-sha256 {}",
-                tuf::root_pin(&data)
-            );
-            println!("Publish it somewhere besides the repository too (website, release notes).");
-            println!(
-                "Next: `quorum tuf release {} --release <version> …`",
-                dir.display()
-            );
-        }
-        TufCmd::Release {
-            dir,
-            release,
-            targets_key,
-            snapshot_key,
-            timestamp_key,
-            targets_expires,
-            snapshot_expires,
-            timestamp_expires,
-        } => {
-            store::check_name("release", &release)?;
-            let (t, s, ts) = (
-                tuf::SignKey::load(&targets_key)?,
-                tuf::SignKey::load(&snapshot_key)?,
-                tuf::SignKey::load(&timestamp_key)?,
-            );
-            let exp = tuf::Expiries {
-                targets: d(&targets_expires)?,
-                snapshot: d(&snapshot_expires)?,
-                timestamp: d(&timestamp_expires)?,
-            };
-            tuf::release(&dir, &release, [&t, &s, &ts], &exp, now)?;
-            println!(
-                "{release} is now the latest. The timestamp expires in {timestamp_expires}: \
-                 run `quorum tuf refresh` before then, every time."
-            );
-        }
-        TufCmd::Refresh {
-            dir,
-            snapshot_key,
-            timestamp_key,
-            snapshot_expires,
-            timestamp_expires,
-        } => {
-            let s = snapshot_key
-                .as_deref()
-                .map(tuf::SignKey::load)
-                .transpose()?;
-            let ts = tuf::SignKey::load(&timestamp_key)?;
-            let exp = tuf::Expiries {
-                targets: d("0s")?,
-                snapshot: d(&snapshot_expires)?,
-                timestamp: d(&timestamp_expires)?,
-            };
-            tuf::refresh(&dir, s.as_ref(), &ts, &exp, now)?;
-            println!(
-                "Re-signed {}.",
-                if s.is_some() {
-                    "the snapshot and timestamp"
-                } else {
-                    "the timestamp"
-                }
-            );
-        }
-        TufCmd::RotateRoot {
-            dir,
-            old_root_keys,
-            root_keys,
-            root_threshold,
-            targets,
-            snapshot,
-            timestamp,
-            root_expires,
-        } => {
-            let old = signers(&old_root_keys)?;
-            let new = signers(&root_keys)?;
-            let keep = |paths: &[PathBuf], role: &str| -> Result<Vec<serde_json::Value>> {
-                if paths.is_empty() {
-                    tuf::current_role_keys(&dir, role)
-                } else {
-                    publics(paths)
-                }
-            };
-            let spec = tuf::RootSpec {
-                root_keys: &new,
-                root_threshold,
-                targets: keep(&targets, "targets")?,
-                snapshot: keep(&snapshot, "snapshot")?,
-                timestamp: keep(&timestamp, "timestamp")?,
-                expires: d(&root_expires)?,
-            };
-            let v = tuf::rotate_root(&dir, &old, &spec, now)?;
-            println!(
-                "Wrote {}: clients follow it on their next check.",
-                dir.join(format!("{v}.root.json")).display()
-            );
-        }
-    }
+    let TufCmd::Refresh {
+        dir,
+        snapshot_key,
+        timestamp_key,
+        snapshot_expires,
+        timestamp_expires,
+    } = cmd;
+    let sk = snapshot_key
+        .as_deref()
+        .map(tuf::SignKey::load)
+        .transpose()?;
+    tuf::refresh(
+        &dir,
+        sk.as_ref(),
+        &tuf::SignKey::load(&timestamp_key)?,
+        &tuf::Expiries {
+            snapshot: time::parse_duration(&snapshot_expires)?,
+            timestamp: time::parse_duration(&timestamp_expires)?,
+        },
+        SystemTime::now(),
+    )?;
+    println!("Refreshed {}.", dir.display());
     Ok(())
 }
 

@@ -23,9 +23,9 @@
         f nixpkgs.legacyPackages.${system} fenix.packages.${system});
       everywhere = nixpkgs.lib.genAttrs (systems ++ [ "aarch64-darwin" "x86_64-darwin" ]);
 
-      # The transparency log's other parts are off the shelf: Tessera writes
-      # the log, litewitness cosigns it. Pinned here for the tests and for
-      # whoever runs a log or a witness.
+      # The producer side is off the shelf: Tessera writes the transparency
+      # log, litewitness cosigns it, tuftool makes the TUF repository. Pinned
+      # here for the tests and for whoever runs them.
       tools = pkgs: {
         posix-oneshot = pkgs.buildGoModule {
           pname = "tessera-posix-oneshot";
@@ -52,6 +52,18 @@
           subPackages = [ "cmd/litewitness" "cmd/witnessctl" ];
           # Its tests want an ssh-agent and short socket paths; ours run it instead.
           doCheck = false;
+        };
+        # The TUF repository's maker (awslabs/tough): create, release, rotate.
+        tuftool = pkgs.rustPlatform.buildRustPackage rec {
+          pname = "tuftool";
+          version = "0.17.0";
+          src = pkgs.fetchCrate {
+            inherit pname version;
+            hash = "sha256-BlC152/Vd3hRSOI2/jf7DZ0ri27lw+kNLuOJ+0OaiUA=";
+          };
+          cargoHash = "sha256-GUbHOCnCy3hrlDL+2NDQwoK0V4ejRXiN2iwVdyFCCto=";
+          nativeBuildInputs = [ pkgs.cmake pkgs.perl ]; # aws-lc-sys
+          doCheck = false; # its integration tests want AWS
         };
       };
     in
