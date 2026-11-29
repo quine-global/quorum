@@ -288,7 +288,9 @@ library (fenix, pinned by `flake.lock`), linked by zig, with the crates
 vendored from `Cargo.lock` and build paths remapped. At commit `21161095`,
 two machines (and one of them twice, `nix build --rebuild`) got
 `ed426feea1487d925651a120b28cbc1e7ad51cd74661f29bdc3813c88c3a3574`, and that
-exact file passes a Bitcoin Core check on Windows.
+exact file passes a Bitcoin Core check on Windows. At `7056b79d` (the log on
+Tessera's tiles), one machine twice got
+`43d0617e5664300154c29b5eeb63980ab03f1482ffbdd17a9d29d216edde8b14`.
 
 So the verifier can be verified the same way: rebuild it, compare, and
 trust it once enough people you trust got the same hash.
