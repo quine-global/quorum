@@ -1,7 +1,7 @@
 name: CI
 
 # Tests on every push and pull request (Dependabot's too: a bump that
-# doesn't build fails its own PR, see docs/HELD-BACK.md). The reproducible
+# doesn't build fails its own PR). The reproducible
 # quorum.exe is built with Nix, and that exact file then checks Bitcoin
 # Core's installer on Windows.
 

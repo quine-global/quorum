@@ -10,7 +10,8 @@
 //! enough witness cosignatures), that the log only grew since it last
 //! looked (or it's a FORK), and reads the leaf hashes, every one checked
 //! against the signed root. `quorum log entry` writes the entry files the
-//! log takes in. Tiles and proofs are Cloudflare's `tlog_tiles` crate.
+//! log takes in. Tiles and proofs are Cloudflare's `tlog_tiles` and
+//! `tlog_core` crates.
 
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
@@ -21,9 +22,9 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use tlog_tiles::{
-    Checkpoint, Hash as TlogHash, HashReader, Tile, TileHashReader, TileReader, stored_hash_index,
-};
+use tlog_checkpoint::CheckpointText;
+use tlog_core::{Hash as TlogHash, HashReader, TlogError, stored_hash_index};
+use tlog_tiles::{Tile, TileHashReader, TileReader};
 
 use crate::cjson;
 use crate::feed::{Attestation, FeedKind};
@@ -108,7 +109,7 @@ pub fn parse_entry(data: &[u8]) -> Result<Parsed> {
 
 /// The leaf hash of an entry (RFC 6962), as the log's tiles hold it.
 pub fn leaf_hash(entry: &[u8]) -> Hash {
-    tlog_tiles::record_hash(entry).0
+    tlog_core::record_hash(entry).0
 }
 
 // ── reading tiles (c2sp.org/tlog-tiles) ─────────────────────────────────────
@@ -152,15 +153,15 @@ impl TileReader for Tiles<'_> {
         8 // tlog-tiles: 256 hashes a tile
     }
 
-    fn read_tiles(&self, tiles: &[Tile]) -> Result<Vec<Vec<u8>>, tlog_tiles::Error> {
+    fn read_tiles(&self, tiles: &[Tile]) -> Result<Vec<Vec<u8>>, TlogError> {
         tiles
             .iter()
             .map(|t| {
                 let want = t.width() as usize * 32;
                 let mut d = get_tile(self.0, &t.level().to_string(), t.level_index(), t.width())
-                    .map_err(|e| tlog_tiles::Error::InvalidInput(format!("{e:#}")))?;
+                    .map_err(|e| TlogError::ConditionNotMet(format!("{e:#}")))?;
                 if d.len() < want {
-                    return Err(tlog_tiles::Error::InvalidTile);
+                    return Err(TlogError::InvalidTile);
                 }
                 d.truncate(want);
                 Ok(d)
@@ -174,7 +175,7 @@ impl TileReader for Tiles<'_> {
 /// The log as it stands, verified: every leaf hash, under a checkpoint
 /// signed by the log and enough witnesses.
 pub struct View {
-    pub checkpoint: Checkpoint,
+    pub checkpoint: CheckpointText,
     pub leaves: Vec<Hash>,
     pub witnesses: Vec<(String, u64)>,
 }
@@ -216,9 +217,10 @@ pub fn fetch(cfg: &LogConfig, state: Option<&Path>) -> Result<View> {
                 let consistent = if old_size == size {
                     root.0 == old_root
                 } else {
-                    let proof = tlog_tiles::prove_tree(size, old_size, &reader)
+                    let proof = tlog_core::consistency_proof(size, old_size, &reader)
                         .context("reading the log's tiles")?;
-                    tlog_tiles::check_tree(&proof, size, root, old_size, TlogHash(old_root)).is_ok()
+                    tlog_core::verify_consistency_proof(&proof, size, root, old_size, TlogHash(old_root))
+                        .is_ok()
                 };
                 if !consistent {
                     bail!(

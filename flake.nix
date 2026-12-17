@@ -78,7 +78,9 @@
             fx.stable.cargo
             fx.targets.${target}.stable.rust-std
           ];
-          vendor = pkgs.rustPlatform.importCargoLock { lockFile = ./Cargo.lock; };
+          # allowBuiltinFetchGit: the [patch.crates-io] crates (azul's, until
+          # they're on crates.io), each at the commit Cargo.lock pins.
+          vendor = pkgs.rustPlatform.importCargoLock { lockFile = ./Cargo.lock; allowBuiltinFetchGit = true; };
           src = pkgs.lib.fileset.toSource {
             root = ./.;
             fileset = pkgs.lib.fileset.unions [ ./Cargo.toml ./Cargo.lock ./src ];
@@ -143,7 +145,7 @@
               root = ./.;
               fileset = pkgs.lib.fileset.unions [ ./Cargo.toml ./Cargo.lock ./src ./tests ];
             };
-            cargoLock.lockFile = ./Cargo.lock;
+            cargoLock = { lockFile = ./Cargo.lock; allowBuiltinFetchGit = true; };
             nativeCheckInputs = builtins.attrValues (tools pkgs) ++ [ pkgs.openssh ];
             buildType = "debug";
           };
@@ -163,7 +165,7 @@
                 root = ./.;
                 fileset = pkgs.lib.fileset.unions [ ./Cargo.toml ./Cargo.lock ./src ];
               };
-              cargoLock.lockFile = ./Cargo.lock;
+              cargoLock = { lockFile = ./Cargo.lock; allowBuiltinFetchGit = true; };
               doCheck = false; # checks.tests
             };
           in
