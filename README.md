@@ -157,7 +157,7 @@ cargo zigbuild --release --target x86_64-pc-windows-gnu
 ```
 
 The tests need the producer-side tools too (cosign, Tessera, litewitness,
-tuftool, GnuPG): `nix develop -c cargo test`, or `nix flake check`.
+tuftool, GnuPG): `nix flake check` (or `nix develop -c cargo test` with your own Rust: the dev shell has the tools, not Rust).
 
 On Windows, HTTPS goes through SChannel and the Windows certificate store;
 elsewhere through rustls. TLS only protects the download: trust comes from

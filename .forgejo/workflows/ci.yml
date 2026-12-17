@@ -27,7 +27,9 @@ jobs:
           set -euo pipefail
           # The runner's service has no Nix on its PATH; NixOS's system profile does.
           export PATH=/run/current-system/sw/bin:$PATH
-          nix --extra-experimental-features 'nix-command flakes' develop -c cargo test
+          # The flake's tests check: cargo test with cosign, Tessera, litewitness,
+          # tuftool and GnuPG, in Nix's sandbox (the dev shell has no Rust).
+          nix --extra-experimental-features 'nix-command flakes' build .#checks.x86_64-linux.tests -L --no-link
 
   windows-exe:
     name: quorum.exe (reproducible)

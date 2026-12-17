@@ -34,7 +34,7 @@ through `ed25519_dalek::pkcs8`. Bumping ed25519-dalek alone (Dependabot's
 tlog_checkpoint and tlog_tiles 0.4 (imports in `src/tlog.rs` and
 `src/note.rs` change), ed25519-dalek 3, p256 0.14 and sha2 0.11; adapt `src/note.rs` to
 signed_note's 0.4 API and the `p256::` uses in `src/keyring.rs`,
-`src/dsse.rs` and `src/tuf.rs`; then `nix develop -c cargo test` and
+`src/dsse.rs` and `src/tuf.rs`; then `nix flake check` and
 `nix build .#windows` (the release exe's hash changes).
 
 azul is mirrored on the forge
