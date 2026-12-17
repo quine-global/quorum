@@ -5,7 +5,13 @@ on reaches crates.io. Don't merge a bump of them (Dependabot will keep
 proposing one) before what's below has happened. The forge's Dependabot
 can't ignore them yet.
 
-## ed25519-dalek 2, p256 0.13, sha2 0.10
+## ed25519-dalek 2, p256 0.13
+
+(sha2 0.11 and getrandom 0.4 went in on their own, 2026-12-17: quorum's
+own code uses them, but the crates below still bring sha2 0.10 and
+getrandom 0.2, so the exe carries both until this upgrade. Next: azul's
+0.4 crates through `[patch.crates-io]`, pinned to a commit, removed once
+they're on crates.io.)
 
 **Waiting for:** azul's 0.4 crates on crates.io: `signed_note`,
 `tlog_core`, `tlog_checkpoint` and `tlog_tiles`. Tracked in
@@ -32,7 +38,7 @@ through `ed25519_dalek::pkcs8`. Bumping ed25519-dalek alone (Dependabot's
 
 **When they're out:** in one commit, move to signed_note, tlog_core,
 tlog_checkpoint and tlog_tiles 0.4 (imports in `src/tlog.rs` and
-`src/note.rs` change), ed25519-dalek 3, p256 0.14 and sha2 0.11; adapt `src/note.rs` to
+`src/note.rs` change), ed25519-dalek 3, and p256 0.14; adapt `src/note.rs` to
 signed_note's 0.4 API and the `p256::` uses in `src/keyring.rs`,
 `src/dsse.rs` and `src/tuf.rs`; then `nix flake check` and
 `nix build .#windows` (the release exe's hash changes).
