@@ -17,6 +17,15 @@ nothing else. It's milestone M1 of
 [quine-global/charter](https://github.com/quine-global/charter): user-chosen
 trust for Windows software.
 
+## Download
+
+`quorum.exe` (Windows, x86-64) is on the
+[releases page](https://github.com/quine-global/quorum/releases). It isn't
+code-signed: check its SHA-256 against the release notes (PowerShell:
+`Get-FileHash quorum.exe`), or better, [rebuild it](#reproducible-rebuild-quorumexe-yourself)
+and compare. On Linux and macOS, `cargo build --release` or
+`nix build github:quine-global/quorum`.
+
 ## Example: Bitcoin Core
 
 ```
@@ -324,7 +333,9 @@ two machines (and one of them twice, `nix build --rebuild`) got
 `ed426feea1487d925651a120b28cbc1e7ad51cd74661f29bdc3813c88c3a3574`, and that
 exact file passes a Bitcoin Core check on Windows. At `7056b79d` (the log on
 Tessera's tiles), one machine twice got
-`43d0617e5664300154c29b5eeb63980ab03f1482ffbdd17a9d29d216edde8b14`.
+`43d0617e5664300154c29b5eeb63980ab03f1482ffbdd17a9d29d216edde8b14`. The
+v0.1.0 release's exe, from two machines (one of them twice), is
+`fecfb48c427d331536358b283dcc170a2591d3bba0bf779d20cf914df8c82ea0`.
 
 So the verifier can be verified the same way: rebuild it, compare, and
 trust it once enough people you trust got the same hash.
