@@ -37,5 +37,10 @@ signed_note's 0.4 API and the `p256::` uses in `src/keyring.rs`,
 `src/dsse.rs` and `src/tuf.rs`; then `nix develop -c cargo test` and
 `nix build .#windows` (the release exe's hash changes).
 
+azul is mirrored on the forge
+([quine-global/azul](https://forge.in.quineglobal.com/quine-global/azul),
+a pull mirror, every 8 hours) in case its 0.4 crates never reach crates.io:
+then this upgrade can take them from there, pinned to a commit.
+
 Not a git dependency on azul meanwhile: the Nix build vendors crates from
 `Cargo.lock`, and a release shouldn't carry unreleased code.
