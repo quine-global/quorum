@@ -16,9 +16,11 @@ mix with the newer line (Dependabot's ed25519-dalek bump, #2, broke the
 build on 2026-12-06 for that; `4e0d9e9` undid it).
 
 **The pin:** `daba8ea94a90cf35993cea6429f5c7dcd2f13064` (azul's main,
-2026-12-16), in `Cargo.toml` and `Cargo.lock`. The flake fetches it with
-`allowBuiltinFetchGit`. Moving it: change the `rev`s, `cargo update -p
-signed_note`, run the tests (`nix flake check`), and note that
+2026-12-16), in `Cargo.toml` and `Cargo.lock`, and its content hash in
+`flake.nix` (`azulHashes`), so Nix fetches it in its sandbox and a
+rebuilder's machine needs no git. Moving it: change the `rev`s,
+`cargo update -p signed_note`, put a dummy hash in `flake.nix` and take
+the real one from the forge's CI error ("got: sha256-…"), and note that
 quorum.exe's hash changes. It's GitHub, not the forge, so anyone can
 rebuild quorum.exe.
 

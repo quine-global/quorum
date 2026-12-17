@@ -18,6 +18,12 @@
 
   outputs = { self, nixpkgs, fenix }:
     let
+      # The [patch.crates-io] crates (azul's, until they're on crates.io;
+      # docs/OVERRIDES.md): the content hash of azul at the commit
+      # Cargo.lock pins, so Nix fetches it in its sandbox (no git needed
+      # on the host). A new pin needs a new hash.
+      azulHashes = builtins.listToAttrs (map (c: { name = "${c}-0.4.0"; value = "sha256-3lUufH1bEwhEdoaEiCTanpffWTvv9DPlNQ/55hMnfug="; })
+        [ "signed_note" "tlog_checkpoint" "tlog_core" "tlog_tiles" ]);
       systems = [ "x86_64-linux" "aarch64-linux" ];
       forAll = f: nixpkgs.lib.genAttrs systems (system:
         f nixpkgs.legacyPackages.${system} fenix.packages.${system});
@@ -78,9 +84,7 @@
             fx.stable.cargo
             fx.targets.${target}.stable.rust-std
           ];
-          # allowBuiltinFetchGit: the [patch.crates-io] crates (azul's, until
-          # they're on crates.io), each at the commit Cargo.lock pins.
-          vendor = pkgs.rustPlatform.importCargoLock { lockFile = ./Cargo.lock; allowBuiltinFetchGit = true; };
+          vendor = pkgs.rustPlatform.importCargoLock { lockFile = ./Cargo.lock; outputHashes = azulHashes; };
           src = pkgs.lib.fileset.toSource {
             root = ./.;
             fileset = pkgs.lib.fileset.unions [ ./Cargo.toml ./Cargo.lock ./src ];
@@ -143,7 +147,7 @@
               root = ./.;
               fileset = pkgs.lib.fileset.unions [ ./Cargo.toml ./Cargo.lock ./src ./tests ];
             };
-            cargoLock = { lockFile = ./Cargo.lock; allowBuiltinFetchGit = true; };
+            cargoLock = { lockFile = ./Cargo.lock; outputHashes = azulHashes; };
             nativeCheckInputs = builtins.attrValues (tools pkgs) ++ [ pkgs.openssh ];
             buildType = "debug";
           };
@@ -163,7 +167,7 @@
                 root = ./.;
                 fileset = pkgs.lib.fileset.unions [ ./Cargo.toml ./Cargo.lock ./src ];
               };
-              cargoLock = { lockFile = ./Cargo.lock; allowBuiltinFetchGit = true; };
+              cargoLock = { lockFile = ./Cargo.lock; outputHashes = azulHashes; };
               doCheck = false; # checks.tests
             };
           in
