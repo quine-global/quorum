@@ -7,7 +7,7 @@ license = "MIT"
 publish = false
 
 [dependencies]
-# ed25519-dalek, p256, sha2, signed_note and tlog_tiles move together:
+# ed25519-dalek, p256, sha2 and azul's crates (signed_note, tlog_*) move together:
 # see docs/HELD-BACK.md before bumping any of them.
 anyhow = "1"
 base64 = "0.23"
