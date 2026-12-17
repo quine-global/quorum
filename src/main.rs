@@ -175,6 +175,9 @@ enum TrustCmd {
 }
 
 fn main() -> ExitCode {
+    // ureq's TLS off Windows: rustls with ring (Cargo.toml).
+    #[cfg(not(windows))]
+    let _ = rustls::crypto::ring::default_provider().install_default();
     match run(Cli::parse()) {
         Ok(true) => ExitCode::SUCCESS,
         Ok(false) => ExitCode::from(1),

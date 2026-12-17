@@ -28,7 +28,10 @@ toml = "1"
 ureq = { version = "3", default-features = false, features = ["native-tls-no-default", "gzip"] }
 
 [target.'cfg(not(windows))'.dependencies]
-ureq = "3"
+# rustls with ring, as before ureq 3.6 moved its default to aws-lc-rs (C,
+# built by cmake; the Nix build has no system copy): main() installs ring.
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+ureq = { version = "3", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots", "gzip"] }
 
 [profile.release]
 codegen-units = 1
