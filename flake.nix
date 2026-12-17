@@ -106,13 +106,11 @@
               mkdir -p $TMPDIR/lib
               printf 'LIBRARY api-ms-win-core-synch-l1-2-0.dll\nEXPORTS\nWaitOnAddress\nWakeByAddressAll\nWakeByAddressSingle\n' > $TMPDIR/synchronization.def
               zig dlltool -m i386:x86-64 -d $TMPDIR/synchronization.def -l $TMPDIR/lib/libsynchronization.a
+              # The vendored crates' own config: crates.io and the [patch] git
+              # sources (azul's), all from ${vendor}.
               mkdir -p .cargo
-              cat > .cargo/config.toml <<EOF
-              [source.crates-io]
-              replace-with = "vendored"
-              [source.vendored]
-              directory = "${vendor}"
-              EOF
+              sed 's|^directory = "cargo-vendor-dir"$|directory = "${vendor}"|' \
+                ${vendor}/.cargo/config.toml > .cargo/config.toml
               # No build-machine paths in the binary.
               export RUSTFLAGS="-L native=$TMPDIR/lib --remap-path-prefix=$PWD=/quorum --remap-path-prefix=${vendor}=/vendor --remap-path-prefix=${toolchain}=/rust --remap-path-prefix=$TMPDIR=/tmp"
               cargo zigbuild --release --frozen --offline --target ${target}
