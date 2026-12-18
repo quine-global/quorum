@@ -89,11 +89,42 @@ quorum trust -p hello threshold 2
 quorum check -p hello hello-1.0.exe
 ```
 
+## Example: Arch Linux packages (rebuilderd)
+
+[rebuilderd](https://github.com/kpcyrd/rebuilderd) instances rebuild a
+distribution's packages and sign an in-toto link for each one that comes out
+bit for bit the same. Each instance is a rebuilder, pinned by its own key:
+
+```
+quorum project add arch --preset archlinux
+quorum trust -p arch add archlinux.org --url https://reproducible.archlinux.org \
+    --fingerprint 2425e08bc41a6024b4b294af816f6d23e87a4ffe0266fba767f879decbed1878 --yes
+quorum trust -p arch threshold 1
+quorum check -p arch pacman-7.1.0.r9.g54d9411-4-x86_64.pkg.tar.zst
+```
+
+```
+pacman-7.1.0.r9.g54d9411-4-x86_64.pkg.tar.zst
+  sha256  e7b847d2989de38ec17ce9e2ca2a7b585ca61604dda0c73bc285b44005b234b1
+  arch (archlinux), signed rebuilds from each rebuilder's rebuilderd
+  archlinux.org        OK
+PASS: 1 pinned rebuilder(s) reproduced this exact file (threshold 1).
+```
+
+reproducible.archlinux.org is the only public Arch instance today, hence
+threshold 1; pin more instances as they appear (`--preset archlinux` sets
+`--feed rebuilderd --distribution archlinux`; other distributions:
+`quorum project add debian --feed rebuilderd --distribution debian`). The
+package is found by its file name (`<name>-<ver>-<rel>-<arch>.pkg.tar.*`,
+`<name>_<ver>_<arch>.deb`, `<name>-<ver>-r<rel>.apk`), through rebuilderd's v1
+API, else v0.
+
 ## Feeds
 
 | Feed | Layout | Signatures |
 |---|---|---|
 | `guix-sigs` | `<release>/<rebuilder>/all.SHA256SUMS{,.asc}` (else `noncodesigned.*`), keys in `builder-keys/<rebuilder>.gpg`: Bitcoin Core's [guix.sigs](https://github.com/bitcoin-core/guix.sigs) | OpenPGP, detached |
+| `rebuilderd` | Per instance (`trust add … --url`): its key at `/api/v1/meta/public-keys` (or `/api/v0/public-keys`), the package by name, then its build's attestation | [in-toto links](https://github.com/in-toto/docs/blob/master/in-toto-spec.md) (in-toto 0.9 metadata), Ed25519 over canonical JSON; the file and its SHA-256 among the link's products |
 | `in-toto` | `<release>/<rebuilder>/attestation.sigstore.json` (a Sigstore bundle, as `cosign attest-blob --bundle` writes) or `attestation.dsse.json` (a bare envelope), keys in `builder-keys/<rebuilder>.pem` | [DSSE](https://github.com/secure-systems-lab/dsse) envelopes holding [in-toto Statements](https://github.com/in-toto/attestation) |
 
 For `in-toto`, a rebuilder's key is an SPKI PEM public key: ECDSA P-256
@@ -103,6 +134,12 @@ anyone can check it without quorum:
 `grep -v -- ----- key.pem | base64 -d | sha256sum`, or
 `openssl pkey -pubin -in key.pem -outform DER | sha256sum` (Ed25519 needs
 OpenSSL 1.1.1 or later; macOS's LibreSSL can't read it).
+
+rebuilderd's keys are the exception: its PEM carries an explicit NULL
+parameter (`MCwwBwYDK2VwBQAD…`), which OpenSSL refuses. quorum reads it, and
+the fingerprint is that of the standard encoding, so one key can't count
+twice under two encodings: the last 32 bytes, after `302a300506032b6570032100`:
+`(printf '302a300506032b6570032100'; grep -v -- ----- key.pem | base64 -d | tail -c 32 | xxd -p) | xxd -r -p | sha256sum`.
 
 Any in-toto Statement counts, whatever its predicate (SLSA provenance, say):
 what matters is its subjects, the file names and their SHA-256. Statements
@@ -121,7 +158,8 @@ another release's folder is refused (`WRONG RELEASE`).
 | `EXPIRED KEY` | OpenPGP key expired since | only with `--allow-expired`, if signed before the expiry |
 | `REVOKED KEY` | OpenPGP key revoked | never |
 | `NOT LISTED` | Their attestation doesn't include this file | no |
-| `NO ATTESTATION` | Nothing from them for this release | no |
+| `NO ATTESTATION` | Nothing from them for this release (rebuilderd: they haven't rebuilt this file) | no |
+| `NOT REPRODUCED` | rebuilderd rebuilt it and it came out different (`BAD`), or not yet: unsigned, so it's no veto | no |
 
 Exit codes: 0 pass, 1 fail, 2 error.
 
@@ -351,6 +389,7 @@ one command (`nix run github:quine-global/quorum#rebuild`).
   attestations of quorum's own builds yet.
 - One person could pin two keys under two names; pin people you know are
   distinct.
-- Tested against: Bitcoin Core 32.1 and 22.0 (guix.sigs), attestations
+- Tested against: Bitcoin Core 32.1 and 22.0 (guix.sigs), reproducible.archlinux.org's
+  rebuilderd (v0 API; v1 in the tests), attestations
   signed by cosign 3.1.6 (the tests, from the flake), ECDSA P-256 signatures made with
   LibreSSL, on macOS and Windows.

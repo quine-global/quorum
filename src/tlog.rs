@@ -62,11 +62,16 @@ pub fn entry(kind: FeedKind, rebuilder: &str, release: &str, att: &Attestation) 
             "kind": "guix-sigs", "rebuilder": rebuilder, "release": release,
             "attestation": STANDARD.encode(sums), "signature": STANDARD.encode(sig),
         }),
+        Attestation::Link(data) => json!({
+            "kind": "rebuilderd", "rebuilder": rebuilder, "release": release,
+            "attestation": STANDARD.encode(data),
+        }),
     };
     debug_assert!(matches!(
         (kind, att),
         (FeedKind::InToto, Attestation::Dsse(_))
             | (FeedKind::GuixSigs, Attestation::PgpSums { .. })
+            | (FeedKind::Rebuilderd, Attestation::Link(_))
     ));
     let e = cjson::encode(&v)?;
     if e.len() > MAX_ENTRY {
@@ -94,6 +99,7 @@ pub fn parse_entry(data: &[u8]) -> Result<Parsed> {
     let att = STANDARD.decode(s("attestation")?)?;
     let att = match v["kind"].as_str() {
         Some("in-toto") => Attestation::Dsse(att),
+        Some("rebuilderd") => Attestation::Link(att),
         Some("guix-sigs") => Attestation::PgpSums {
             sums: att,
             sig: STANDARD.decode(s("signature")?)?,
@@ -219,8 +225,14 @@ pub fn fetch(cfg: &LogConfig, state: Option<&Path>) -> Result<View> {
                 } else {
                     let proof = tlog_core::consistency_proof(size, old_size, &reader)
                         .context("reading the log's tiles")?;
-                    tlog_core::verify_consistency_proof(&proof, size, root, old_size, TlogHash(old_root))
-                        .is_ok()
+                    tlog_core::verify_consistency_proof(
+                        &proof,
+                        size,
+                        root,
+                        old_size,
+                        TlogHash(old_root),
+                    )
+                    .is_ok()
                 };
                 if !consistent {
                     bail!(

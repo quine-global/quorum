@@ -23,8 +23,13 @@ pub const DEFAULT_THRESHOLD: usize = 3;
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProjectFile {
     pub feed: FeedKind,
-    /// An https:// base URL, or a local directory.
+    /// An https:// base URL, or a local directory. Empty for rebuilderd,
+    /// whose rebuilders each have their own URL.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub source: String,
+    /// rebuilderd: the distribution its instances are asked about (archlinux).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub distribution: Option<String>,
     /// Infer the release from file names that start with this (`bitcoin-`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub release_prefix: Option<String>,
@@ -47,6 +52,9 @@ pub struct Rebuilder {
     pub name: String,
     /// Fingerprints of the keys that speak for them.
     pub fingerprints: Vec<String>,
+    /// rebuilderd: the instance's base URL.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
 }
 
 pub struct Project {

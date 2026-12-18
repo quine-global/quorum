@@ -8,8 +8,11 @@
 //!   <release>/<rebuilder>/attestation.sigstore.json       a Sigstore bundle (cosign attest-blob --bundle)
 //!   <release>/<rebuilder>/attestation.dsse.json           or a bare DSSE envelope; either way an in-toto Statement
 //!   builder-keys/<rebuilder>.pem                          SPKI PEM public key(s)
+//!
+//! rebuilderd (each pinned rebuilder is an instance, at its own URL): see
+//! rebuilderd.rs. Looked up by package, not by release.
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
 use crate::source::Source;
@@ -20,6 +23,7 @@ use crate::sums;
 pub enum FeedKind {
     GuixSigs,
     InToto,
+    Rebuilderd,
 }
 
 pub enum Attestation {
@@ -27,6 +31,8 @@ pub enum Attestation {
     PgpSums { sums: Vec<u8>, sig: Vec<u8> },
     /// A DSSE envelope.
     Dsse(Vec<u8>),
+    /// A signed in-toto link, as rebuilderd serves it.
+    Link(Vec<u8>),
 }
 
 impl FeedKind {
@@ -34,6 +40,8 @@ impl FeedKind {
         match self {
             FeedKind::GuixSigs => format!("builder-keys/{rebuilder}.gpg"),
             FeedKind::InToto => format!("builder-keys/{rebuilder}.pem"),
+            // Each instance serves its own (rebuilderd::public_keys).
+            FeedKind::Rebuilderd => String::new(),
         }
     }
 
@@ -74,6 +82,7 @@ impl FeedKind {
                 }
                 Ok(None)
             }
+            FeedKind::Rebuilderd => bail!("rebuilderd links are looked up per instance"),
         }
     }
 }

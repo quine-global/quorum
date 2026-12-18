@@ -82,6 +82,8 @@ pub fn parse(data: &[u8]) -> Result<Vec<PubKey>> {
         for block in pem_blocks(text, "PUBLIC KEY") {
             if let Ok(k) = ed25519_dalek::VerifyingKey::from_public_key_pem(&block) {
                 keys.push(PubKey::Ed25519(k));
+            } else if let Some(k) = ed25519_with_null_params(&block) {
+                keys.push(PubKey::Ed25519(k));
             } else if let Ok(k) = p256::ecdsa::VerifyingKey::from_public_key_pem(&block) {
                 keys.push(PubKey::P256(k));
             } else {
@@ -95,6 +97,23 @@ pub fn parse(data: &[u8]) -> Result<Vec<PubKey>> {
         .into_iter()
         .map(|c| PubKey::Pgp(Box::new(c)))
         .collect())
+}
+
+/// rebuilderd's keys: Ed25519 SPKI whose AlgorithmIdentifier carries an
+/// explicit NULL parameter, which RFC 8410 forbids and strict parsers refuse.
+/// Exactly that encoding; the fingerprint is the standard one's, so the same
+/// key in either encoding is one key.
+fn ed25519_with_null_params(pem: &str) -> Option<ed25519_dalek::VerifyingKey> {
+    use base64::Engine;
+    const PREFIX: [u8; 14] = [
+        0x30, 0x2c, 0x30, 0x07, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x05, 0x00, 0x03, 0x21, 0x00,
+    ];
+    let body: String = pem.lines().filter(|l| !l.starts_with("-----")).collect();
+    let der = base64::engine::general_purpose::STANDARD
+        .decode(body.trim())
+        .ok()?;
+    let raw: [u8; 32] = der.strip_prefix(&PREFIX)?.try_into().ok()?;
+    ed25519_dalek::VerifyingKey::from_bytes(&raw).ok()
 }
 
 /// Every `-----BEGIN <label>----- … -----END <label>-----` block, whole.

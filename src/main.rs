@@ -11,6 +11,7 @@ mod feed;
 mod keyring;
 mod note;
 mod pgp;
+mod rebuilderd;
 mod source;
 mod store;
 mod sums;
@@ -107,14 +108,17 @@ enum ProjectCmd {
     /// Add a project
     Add {
         name: String,
-        /// A known project's settings: bitcoin-core
-        #[arg(long, conflicts_with_all = ["feed", "source"])]
+        /// A known project's settings: bitcoin-core, archlinux
+        #[arg(long, conflicts_with_all = ["feed", "source", "distribution"])]
         preset: Option<String>,
         #[arg(long, value_enum, required_unless_present = "preset")]
         feed: Option<FeedKind>,
-        /// The feed's base URL (https://…) or a local directory
-        #[arg(long, required_unless_present = "preset")]
+        /// The feed's base URL (https://…) or a local directory (not for rebuilderd)
+        #[arg(long)]
         source: Option<String>,
+        /// rebuilderd: the distribution to ask its instances about (archlinux, debian, …)
+        #[arg(long)]
+        distribution: Option<String>,
         /// Infer the release from file names starting with this
         #[arg(long)]
         release_prefix: Option<String>,
@@ -159,6 +163,9 @@ enum TrustCmd {
         /// Take the key from this file instead of the feed
         #[arg(long)]
         key_file: Option<PathBuf>,
+        /// rebuilderd: the instance's base URL (https://reproducible.archlinux.org)
+        #[arg(long)]
+        url: Option<String>,
         /// Pin without asking (only sensible with --fingerprint)
         #[arg(long)]
         yes: bool,
@@ -252,6 +259,7 @@ fn project_cmd(home: &Path, cmd: ProjectCmd) -> Result<()> {
             preset,
             feed,
             source,
+            distribution,
             release_prefix,
             tuf,
             tuf_root_sha256,
@@ -290,16 +298,51 @@ fn project_cmd(home: &Path, cmd: ProjectCmd) -> Result<()> {
                 Some("bitcoin-core") => ProjectFile {
                     feed: FeedKind::GuixSigs,
                     source: source::GUIX_SIGS_URL.into(),
+                    distribution: None,
                     release_prefix: Some(release_prefix.unwrap_or_else(|| "bitcoin-".into())),
                     threshold: None,
                     tuf: tuf.clone(),
                     log: log.clone(),
                     rebuilders: vec![],
                 },
-                Some(other) => bail!("no preset {other:?} (there is: bitcoin-core)"),
+                Some("archlinux") => ProjectFile {
+                    feed: FeedKind::Rebuilderd,
+                    source: String::new(),
+                    distribution: Some("archlinux".into()),
+                    release_prefix: None,
+                    threshold: None,
+                    tuf: tuf.clone(),
+                    log: log.clone(),
+                    rebuilders: vec![],
+                },
+                Some(other) => {
+                    bail!("no preset {other:?} (there are: bitcoin-core, archlinux)")
+                }
+                None if feed == Some(FeedKind::Rebuilderd) => ProjectFile {
+                    feed: FeedKind::Rebuilderd,
+                    source: match source {
+                        Some(_) => bail!(
+                            "a rebuilderd project has no --source: each rebuilder is an instance, \
+                             with its own `trust add … --url`"
+                        ),
+                        None => String::new(),
+                    },
+                    distribution: Some(distribution.context(
+                        "--distribution: what to ask the instances about (archlinux, debian, …)",
+                    )?),
+                    release_prefix,
+                    threshold: None,
+                    tuf: tuf.clone(),
+                    log: log.clone(),
+                    rebuilders: vec![],
+                },
                 None => ProjectFile {
                     feed: feed.context("--feed")?,
                     source: source.context("--source")?,
+                    distribution: match distribution {
+                        Some(_) => bail!("--distribution is for rebuilderd feeds"),
+                        None => None,
+                    },
                     release_prefix,
                     threshold: None,
                     tuf: tuf.clone(),
@@ -307,6 +350,9 @@ fn project_cmd(home: &Path, cmd: ProjectCmd) -> Result<()> {
                     rebuilders: vec![],
                 },
             };
+            if file.feed == FeedKind::Rebuilderd && (file.tuf.is_some() || file.log.is_some()) {
+                bail!("rebuilderd projects check packages, not releases: no --tuf or --log");
+            }
             // Fetch and check the TUF root before creating anything.
             let root = match &tuf {
                 Some(url) => {
@@ -343,10 +389,16 @@ fn project_cmd(home: &Path, cmd: ProjectCmd) -> Result<()> {
                 let _ = Project::remove(home, &name);
                 return Err(e.context("pinning the TUF root"));
             }
-            println!(
-                "Added {} ({:?} feed at {}). Next: `quorum trust -p {} add <rebuilder>`.",
-                p.name, p.file.feed, p.file.source, p.name
-            );
+            match &p.file.distribution {
+                Some(d) => println!(
+                    "Added {} (rebuilderd, {d}). Next: `quorum trust -p {} add <rebuilder> --url https://…`.",
+                    p.name, p.name
+                ),
+                None => println!(
+                    "Added {} ({:?} feed at {}). Next: `quorum trust -p {} add <rebuilder>`.",
+                    p.name, p.file.feed, p.file.source, p.name
+                ),
+            }
         }
         ProjectCmd::List => {
             for n in store::list(home)? {
@@ -355,7 +407,7 @@ fn project_cmd(home: &Path, cmd: ProjectCmd) -> Result<()> {
                     "{:<20} {:?}  {}  {} rebuilder(s), threshold {}",
                     n,
                     p.file.feed,
-                    p.file.source,
+                    p.file.distribution.as_deref().unwrap_or(&p.file.source),
                     p.file.rebuilders.len(),
                     p.threshold()
                 );
@@ -395,7 +447,9 @@ fn trust_cmd(p: &mut Project, cmd: TrustCmd) -> Result<()> {
         TrustCmd::List => {
             println!(
                 "Project:   {} ({:?} feed at {})",
-                p.name, p.file.feed, p.file.source
+                p.name,
+                p.file.feed,
+                p.file.distribution.as_deref().unwrap_or(&p.file.source)
             );
             println!(
                 "Threshold: {} pinned rebuilder(s) must agree",
@@ -416,15 +470,35 @@ fn trust_cmd(p: &mut Project, cmd: TrustCmd) -> Result<()> {
                         .join("; "),
                     Err(e) => format!("key unreadable: {e:#}"),
                 };
-                println!("  {:<20} {}  {}", r.name, r.fingerprints.join(","), note);
+                let at = r
+                    .url
+                    .as_deref()
+                    .map(|u| format!("  {u}"))
+                    .unwrap_or_default();
+                println!(
+                    "  {:<20} {}  {}{at}",
+                    r.name,
+                    r.fingerprints.join(","),
+                    note
+                );
             }
         }
         TrustCmd::Add {
             name,
             fingerprint,
             key_file,
+            url,
             yes,
         } => {
+            let rebuilderd = p.file.feed == FeedKind::Rebuilderd;
+            match (&url, rebuilderd) {
+                (None, true) => bail!("--url: the rebuilderd instance {name} is"),
+                (Some(_), false) => bail!("--url is for rebuilderd projects"),
+                (Some(u), true) if !u.starts_with("https://") && !u.starts_with("http://") => {
+                    bail!("--url {u}: an http(s):// address")
+                }
+                _ => {}
+            }
             store::check_name("rebuilder name", &name)?;
             if p.rebuilder(&name).is_some() {
                 bail!("{name} is already pinned (`trust refresh` updates keys)");
@@ -434,6 +508,10 @@ fn trust_cmd(p: &mut Project, cmd: TrustCmd) -> Result<()> {
                     std::fs::read(f).with_context(|| format!("reading {}", f.display()))?,
                     f.display().to_string(),
                 ),
+                None if rebuilderd => {
+                    let u = url.as_deref().unwrap_or_default();
+                    (rebuilderd::public_keys(u)?, format!("public keys from {u}"))
+                }
                 None => {
                     let path = p.file.feed.key_path(&name);
                     let data = src
@@ -486,6 +564,7 @@ fn trust_cmd(p: &mut Project, cmd: TrustCmd) -> Result<()> {
             p.file.rebuilders.push(Rebuilder {
                 name: name.clone(),
                 fingerprints: pinned,
+                url: url.map(|u| u.trim_end_matches('/').to_string()),
             });
             p.save()?;
             println!(
@@ -522,9 +601,12 @@ fn trust_cmd(p: &mut Project, cmd: TrustCmd) -> Result<()> {
             let mut failed = false;
             for r in p.file.rebuilders.clone() {
                 let res = (|| -> Result<String> {
-                    let data = src
-                        .get(&p.file.feed.key_path(&r.name))?
-                        .context("no longer in the feed")?;
+                    let data = match &r.url {
+                        Some(u) => rebuilderd::public_keys(u)?,
+                        None => src
+                            .get(&p.file.feed.key_path(&r.name))?
+                            .context("no longer in the feed")?,
+                    };
                     let keys = keyring::parse(&data)?;
                     if let Some(missing) = r
                         .fingerprints
@@ -576,6 +658,8 @@ enum Verdict {
     BadSignature(Vec<String>),
     /// A rebuild attestation for another release, moved here.
     WrongRelease(String),
+    /// rebuilderd rebuilt it, with this status, and signed nothing.
+    NotReproduced(String),
     Error(String),
 }
 
@@ -595,7 +679,10 @@ fn check(
             .to_string_lossy()
             .into_owned(),
     };
+    let rebuilderd = p.file.feed == FeedKind::Rebuilderd;
     let release = match release {
+        // rebuilderd: the package's version is in its name.
+        _ if rebuilderd => String::new(),
         Some(r) => r.to_string(),
         None => p
             .file
@@ -604,7 +691,9 @@ fn check(
             .and_then(|pre| sums::release_from_name(&name, pre))
             .with_context(|| format!("can't tell the release from {name:?}; pass --release"))?,
     };
-    store::check_name("release", &release)?;
+    if !rebuilderd {
+        store::check_name("release", &release)?;
+    }
     let threshold = p.threshold();
     if p.file.rebuilders.is_empty() {
         bail!(
@@ -623,11 +712,17 @@ fn check(
     let hash = sums::sha256_file(file)?;
     println!("{name}");
     println!("  sha256  {hash}");
-    println!(
-        "  {} {release}, attestations from {}",
-        p.name,
-        src.describe()
-    );
+    match &p.file.distribution {
+        Some(d) if rebuilderd => println!(
+            "  {} ({d}), signed rebuilds from each rebuilder's rebuilderd",
+            p.name
+        ),
+        _ => println!(
+            "  {} {release}, attestations from {}",
+            p.name,
+            src.describe()
+        ),
+    }
     if let Some(url) = &p.file.tuf {
         match tuf::update(
             &p.tuf_dir(),
@@ -773,7 +868,17 @@ fn check(
                 "their attestation doesn't include this file".into(),
                 false,
             ),
+            Verdict::NoAttestation if rebuilderd => (
+                "NO ATTESTATION",
+                "they haven't rebuilt this file".into(),
+                false,
+            ),
             Verdict::NoAttestation => ("NO ATTESTATION", format!("nothing for {release}"), false),
+            Verdict::NotReproduced(status) => (
+                "NOT REPRODUCED",
+                format!("their rebuild is {status}, unsigned: counts neither way"),
+                false,
+            ),
             Verdict::Error(e) => ("ERROR", e.clone(), false),
         };
         // With a log, an attestation counts only if it's in there for all to see.
@@ -819,8 +924,22 @@ fn judge(
 ) -> (Verdict, Option<tlog::Hash>) {
     let mut leaf = None;
     let res = (|| -> Result<Verdict> {
-        let Some(att) = p.file.feed.fetch(src, release, &r.name, name)? else {
-            return Ok(Verdict::NoAttestation);
+        let att = if p.file.feed == FeedKind::Rebuilderd {
+            let url = r
+                .url
+                .as_deref()
+                .context("no --url pinned for this rebuilder")?;
+            let dist = p.file.distribution.as_deref().unwrap_or_default();
+            match rebuilderd::lookup(url, dist, name)? {
+                rebuilderd::Lookup::Attested(link) => Attestation::Link(link),
+                rebuilderd::Lookup::NotReproduced(s) => return Ok(Verdict::NotReproduced(s)),
+                rebuilderd::Lookup::NotRebuilt => return Ok(Verdict::NoAttestation),
+            }
+        } else {
+            match p.file.feed.fetch(src, release, &r.name, name)? {
+                Some(att) => att,
+                None => return Ok(Verdict::NoAttestation),
+            }
         };
         leaf = Some(tlog::leaf_hash(&tlog::entry(
             p.file.feed,
@@ -860,6 +979,16 @@ fn judge(
                         let subjects = st.subjects.into_iter().map(|(n, h)| (h, n)).collect();
                         (SigStatus::Good { created: None }, subjects)
                     }
+                }
+            }
+            Attestation::Link(data) => {
+                let refs: Vec<&PubKey> = keys.iter().collect();
+                match rebuilderd::verify(&data, &refs)? {
+                    rebuilderd::Outcome::Bad(ids) => return Ok(Verdict::BadSignature(ids)),
+                    rebuilderd::Outcome::Good(products) => (
+                        SigStatus::Good { created: None },
+                        products.into_iter().map(|(n, h)| (h, n)).collect(),
+                    ),
                 }
             }
         };
@@ -1118,6 +1247,13 @@ fn monitor(p: &Project) -> Result<bool> {
                         Some(st.subjects)
                     }
                     dsse::Outcome::Bad(_) => None,
+                }
+            }
+            Attestation::Link(data) => {
+                let refs: Vec<&PubKey> = keys.iter().collect();
+                match rebuilderd::verify(data, &refs)? {
+                    rebuilderd::Outcome::Good(products) => Some(products),
+                    rebuilderd::Outcome::Bad(_) => None,
                 }
             }
         };
