@@ -383,6 +383,13 @@ trust it once enough people you trust got the same hash.
 To rebuild releases and attest them: [docs/REBUILDER.md](docs/REBUILDER.md),
 one command (`nix run github:quine-global/quorum#rebuild`).
 
+## Prior art
+
+The rule isn't new (in-toto's step thresholds, apt-transport-in-toto for
+Debian); nobody offers it for any file, on Windows, with trust you pin.
+What we compared, and why quorum rather than changing Witness or in-toto:
+[docs/PRIOR_ART.md](docs/PRIOR_ART.md).
+
 ## Not yet (see the charter)
 
 - **Attested releases of quorum (M5).** Rebuilders don't publish signed
