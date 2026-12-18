@@ -72,7 +72,8 @@ the evidence rebuilders actually publish, with trust the user pins.
 2. **Propose a step threshold to Witness**, as an issue before any code: *k*
    collections from distinct functionaries, all reporting the same products,
    with in-toto's semantics as the reference. Useful to Witness users on its
-   own, whatever becomes of quorum.
+   own, whatever becomes of quorum:
+   [in-toto/go-witness#850](https://github.com/in-toto/go-witness/issues/850).
 3. **If it lands:** a `witness` feed in quorum, and optionally exporting a
    project's pins and threshold as a Witness policy (or an in-toto layout),
    so `witness verify` reaches the same answer: two front ends to one trust
